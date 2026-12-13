@@ -75,7 +75,10 @@ RUN curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/
     && rm -f /tmp/ffuf.tgz
 
 # 工具链自检：缺一个就构建失败
-RUN command -v gcc g++ make qemu-i386 nmap sqlmap binwalk ffuf 7z sqlite3 openssl \
+# 注意：dash 的 `command -v` 多参数只检查第一个，必须逐个循环
+RUN for t in gcc g++ make qemu-i386 nmap sqlmap binwalk ffuf 7z sqlite3 openssl; do \
+      command -v "$t" || exit 1; \
+    done \
     && python3 -c "import pwn, Crypto, z3, requests"
 
 # pi 在容器里不需要 Git Bash（Linux 原生），但保留 powershell 兜底无意义，故用默认工具
