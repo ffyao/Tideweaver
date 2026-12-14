@@ -48,7 +48,7 @@
 
 ### 版本核对（唯一可信来源）
 
-一键自查（镜像内）：`bash /opt/agent/toolbox/verify.sh`；宿主机用 `docker run --rm --entrypoint bash tideweaver:v2 /opt/agent/toolbox/verify.sh`（只读；缺失项或冒烟失败退出码非 0）。
+一键自查（镜像内）：`bash /opt/agent/toolbox/verify.sh`；宿主机用 `docker run --rm --entrypoint bash "${TAG:-tideweaver:v1}" /opt/agent/toolbox/verify.sh`（只读；缺失项或冒烟失败退出码非 0）。
 
 ```bash
 python3 -m pip show pwntools pycryptodome z3-solver requests | rg '^(Name|Version):'
@@ -56,7 +56,7 @@ node --version && npm --version && (pi --version 2>/dev/null || pi -v)
 gdb --version | head -1
 ```
 
-> 以上为 2026-12-13 镜像实测（`tideweaver:v2`）；如与镜像内 `verify.sh` 输出不一致，以镜像为准并回填本表。
+> 以上为 2026-12-13 镜像实测（构建 tag `tideweaver:v2`；发布 tag 以 `tideweaver:v1` 为准）；如与镜像内 `verify.sh` 输出不一致，以镜像为准并回填本表。
 
 ## HTTP / 网络
 
