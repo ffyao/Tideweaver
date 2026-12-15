@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import importlib
 import json
 import os
@@ -121,6 +122,8 @@ def _solver_call(
             cwd=str(ws),
             env={**os.environ, "ARENA_WORKSPACE": str(ws)},
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=max(0.1, remaining),
         )
@@ -210,16 +213,19 @@ def run(ws, solver=None, timeout=15) -> dict:
         write_json(durable, record)
 
         pending = _pending(ws)
-        counts = {
-            item["unique_code"]: sum(
-                x["unique_code"] == item["unique_code"] for x in pending
-            )
-            for item in pending
-        }
-        for item in pending:
-            uc, fid = item["unique_code"], item.get("flag_id")
-            key = f"{uc}:{fid or 'default'}"
-            prior = outcomes.get("submissions", {}).get(key)
+        counts = Counter(item["unique_code"] for item in pending)
+        submissions = outcomes.setdefault("submissions", {})
+        state = read_json(ws / "state.json", {}) or {}
+        completed = set(state.get("solved") or [])
+        known = state.get("flags") or {}
+        started = set()
+        for index, item in enumerate(pending, 1):
+            uc = item["unique_code"]
+            raw_id = item.get("flag_id")
+            fid = str(raw_id).strip() if type(raw_id) in (str, int) else ""
+            ambiguous = not fid and (counts[uc] > 1 or raw_id is not None)
+            key = f"{uc}:?{index}" if ambiguous else f"{uc}:{fid or 'default'}"
+            prior = submissions.get(key)
             # An attempted submit (including timeout) is durable and never repeated automatically.
             if prior:
                 if (
@@ -229,26 +235,37 @@ def run(ws, solver=None, timeout=15) -> dict:
                     prior["submit"] = "unknown"
                     write_json(durable, record)
                 continue
-            # solver's state dedup is per unique_code; do not claim multi-flag support it lacks.
-            if fid not in (None, "", "default") or counts[uc] > 1:
-                outcomes.setdefault("submissions", {})[key] = {
-                    "submit": "skipped_multi_flag_unsupported"
-                }
+            sub = submissions[key] = {}
+            if uc in completed or (fid and fid in known.get(uc, [])) or (
+                uc not in known and uc in (state.get("submitted") or [])
+            ):
+                sub.update(submit="ok", verdict="already_confirmed" if uc not in completed else "challenge_complete")
                 continue
-            sub = outcomes.setdefault("submissions", {}).setdefault(key, {})
-            sub["start"] = "in_progress"
-            write_json(durable, record)
-            start, _ = _solver_call(solver, ["start", uc], ws, deadline)
-            sub["start"] = start
+            if ambiguous:
+                sub["submit"] = "missing_flag_id"
+                continue
+            start = "ok"
+            if uc not in started:
+                sub["start"] = "in_progress"
+                write_json(durable, record)
+                start, _ = _solver_call(solver, ["start", uc], ws, deadline)
+                sub["start"] = start
+                if start == "ok":
+                    started.add(uc)
             if start == "ok":
                 sub["submit"] = "in_progress"
                 write_json(durable, record)
-                result, reply = _solver_call(
-                    solver, ["submit", uc, item["flag"]], ws, deadline
-                )
+                args = ["submit", uc, item["flag"]]
+                if fid:
+                    args.extend(["--flag-id", fid])
+                result, reply = _solver_call(solver, args, ws, deadline)
                 sub["submit"] = result
                 if result == "ok":
-                    sub["verdict"] = str(reply.get("verdict") or "submitted")
+                    sub["verdict"] = "already_confirmed" if reply.get("skipped") else "accepted"
+                    if isinstance(reply.get("is_completed"), bool):
+                        sub["is_completed"] = reply["is_completed"]
+                        if sub["is_completed"]:
+                            completed.add(uc)
             else:
                 sub["submit"] = "not_attempted_start_failed"
             write_json(durable, record)
