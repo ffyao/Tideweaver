@@ -33,7 +33,7 @@ def _finish(summary, snap):
     verification = closeout.get("verification")
     verified = verification == "finish_confirmed"
     # An explicit official false is a contradiction, never a successful finish.
-    return "已确认" if verified and value is not False else "finish 未确认"
+    return "finish 已确认" if verified and value is not False else "finish 未确认"
 
 
 def _sections(summary, s):
@@ -74,7 +74,9 @@ def _sections(summary, s):
     left = [f"{k}：{v}。" for k, v in s.get("metric_reasons", {}).items()]
     outcomes = (summary.get("closeout") or {}).get("outcomes") or {}
     for key, value in (outcomes.get("submissions") or {}).items():
-        if value.get("submit") != "ok":
+        if value.get("submit") == "missing_flag_id":
+            left.append(f"补交 {key}：缺少可区分的 Flag ID，未提交；需复核。")
+        elif value.get("submit") != "ok":
             left.append(f"补交 {key}：{value.get('submit', 'unknown')}；需 S3 复核。")
     for name, value in (outcomes.get("workers") or {}).items():
         if not all(value.values()):

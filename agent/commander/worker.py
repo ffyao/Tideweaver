@@ -388,7 +388,8 @@ MISSION_TEMPLATE = """你就是执行者（worker），**本消息本身就是�
 2. 运行 {py} -X utf8 {skill}/scripts/tick.py，按其结论决定继续或弃题
 3. 拿题面与附件：{py} -X utf8 {skill}/scripts/solver.py files {uc} --all（原始字节自动落盘）
 4. 提交前必须先 {py} -X utf8 {skill}/scripts/solver.py start {uc}（离线题也一样）
-5. 交卷：{py} -X utf8 {skill}/scripts/solver.py submit {uc} <flag>
+5. 交卷：{py} -X utf8 {skill}/scripts/solver.py submit {uc} <flag> [--flag-id <ID>]
+   accepted 只代表该项正确；以 is_completed=true 为整题完成依据。
 
 纪律：
 - **第一步必须跑 tick.py，并把它的最后一整行原样写进 notes.md 第一行**（这是你服从任务书的证据）
@@ -649,12 +650,13 @@ def cmd_board(a: dict) -> int:
     import metrics
     snap = metrics.refresh(WS)
     board["metrics"] = snap
+    confirmed = snap["flags"]["confirmed"]
     board["global_facts"] = read_facts("")
     if a.get("json"):
         return emit({"ok": True, **board})
     lines = [f"== board @ {time.strftime('%H:%M:%S', time.localtime(board['now']))} ==",
              f"旧账已解 {board['solved']} / 已交 {board['submitted']}（不代表整题完成） / 封存 {len(board['parked'])}",
-             f"完整题 {snap['flags']['full_challenges']} / 确认 Flag {snap['flags']['confirmed']}", metrics.format_line(snap),
+             f"完整题 {snap['flags']['full_challenges']} / 部分题 {snap['flags']['partial_challenges']} / 确认 Flag {confirmed if confirmed is not None else '-'}", metrics.format_line(snap),
              f"异常事件 {snap['exceptions']['count']} 次；涉及 {snap['exceptions']['workers']} 个工位"]
     for w in rows:
         mark = "g" if w.get("tier") == "smart" else "w"
