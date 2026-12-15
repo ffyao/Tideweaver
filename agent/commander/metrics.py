@@ -162,9 +162,9 @@ def _flags(state, detail):
     return counts, available and not bool(solved - counts.keys()), conflicts
 
 
-def _exceptions(ws):
+def _exceptions(events):
     groups = {}
-    for x in _lines(ws / "log.jsonl"):
+    for x in events:
         if x.get("act") != "s4_error":
             continue
         worker = str(x.get("worker") or "")
@@ -229,11 +229,23 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
     counts, exact, flag_conflicts = _flags(state, detail)
     solved = {str(x) for x in state.get("solved", []) if x is not None}
     given = {str(x) for x in state.get("given_up", []) if x is not None}
-    worked = status_ch | solved | given | set(counts)
+    events = _lines(ws / "log.jsonl")
+    # S3 records completion separately from an individual accepted flag.
+    receipts = {}
+    for row in events:
+        if (row.get("act") == "submit" and row.get("verdict") == "accepted"
+                and isinstance(row.get("completed"), bool) and row.get("uc")):
+            receipts[str(row["uc"])] = row["completed"]
+    durable = read_json(ws / "closeout.json", {}) or {}
+    for key, sub in (durable.get("outcomes", {}).get("submissions") or {}).items():
+        if isinstance(sub.get("is_completed"), bool):
+            receipts[key.partition(":")[0]] = sub["is_completed"]
+    worked = status_ch | solved | given | set(counts) | set(receipts)
+    exact = exact and receipts.keys() <= counts.keys()
     per = []
     full = partial = unknown = 0
     conflicts = []
-    for uc in sorted(worked | set(counts)):
+    for uc in sorted(worked):
         d = detail.get(uc, {}) if isinstance(detail.get(uc, {}), dict) else {}
         m = cache.get(uc, {})
         total = _num(d.get("total_flags"))
@@ -243,13 +255,24 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
             if total is not None and total.is_integer() and total > 0
             else None
         )
-        confirmed = counts.get(uc, 0 if exact else None)
+        confirmed = counts.get(uc)
         bad = uc in flag_conflicts or (
             total is not None and confirmed is not None and confirmed > total
         )
-        official = (
-            d.get("is_completed") if "is_completed" in d else m.get("is_completed")
-        )
+        # Never treat a list snapshot taken before submission as a veto.
+        official = receipts.get(uc)
+        if isinstance(d.get("is_completed"), bool):
+            bad |= official is not None and official != d["is_completed"]
+            official = d["is_completed"]
+        if official is None:
+            if m.get("is_completed") is True:
+                official = True
+            elif total is None and uc in solved and confirmed:
+                official = True
+            elif not confirmed:
+                official = m.get("is_completed")
+        if official is True and confirmed is None:
+            exact = False
         stated_count = _num(d.get("confirmed_flags"))
         if (
             stated_count is not None
@@ -304,7 +327,6 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
         )
     # Once closeout has recorded a terminal summary, its wrap time freezes elapsed time.
     prior = read_json(ws / "summary.json", {}) or {}
-    durable = read_json(ws / "closeout.json", {}) or {}
     close_summary = durable.get("summary") if isinstance(durable, dict) else None
     close_summary = close_summary if isinstance(close_summary, dict) else prior
     closeout = (
@@ -366,7 +388,7 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
     done_given = given - done_ch
     reasons = {}
     if not exact:
-        reasons["confirmed_flags"] = "legacy solved entries lack per-flag identifiers"
+        reasons["confirmed_flags"] = "缺少逐项确认记录，无法核实全场 Flag 总数"
     if conflicts:
         reasons["flag_conflict"] = "flag evidence conflicts: " + ", ".join(conflicts)
     if attempt is None:
@@ -439,7 +461,7 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
             "duplicate_effort_rate": ds / ats if ats else None,
         },
         "per_challenge": per,
-        "exceptions": _exceptions(ws),
+        "exceptions": _exceptions(events),
         "official": ann.get("official", {}),
     }
 
