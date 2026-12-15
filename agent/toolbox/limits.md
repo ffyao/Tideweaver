@@ -24,4 +24,6 @@
 | `409 start the challenge before submitting` | **离线题也必须先 `start`** |
 | `rejected` | 判定正常，不加分不释放 |
 | `401` | token 缺失/过期；先确认 attempt 是否已结束 |
-| `accepted` | 平台自动释放该题环境，不用手动收尾 |
+| `429` | 限流；solver.py 自动退避重试，耗尽后先等 |
+| `accepted` + `is_completed=true` | 该题全部 flag 已交，平台自动释放环境 |
+| `accepted` + `is_completed=false` | 只记录当前 flag；环境保留，继续找剩余 flag |
