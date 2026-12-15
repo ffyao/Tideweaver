@@ -1,4 +1,4 @@
-# 工具清单（镜像 `tideweaver:v1`；版本以核对命令为准）
+# 工具清单（镜像 `tideweaver:v1`；版本以镜像内 `versions.txt` + `verify.sh` 为准）
 
 > 只写"怎么调"和"本镜像的坑"；不写该拿它打什么。
 
@@ -46,17 +46,20 @@
 
 > capstone 固定 `<6`：bookworm 的 binwalk 依赖 5.x API；capstone 6 把 `CS_ARCH_ARM64` 改名，会把 binwalk 弄坏。
 
-### 版本核对（唯一可信来源）
+### 版本核对（唯一可信来源：镜像内 `versions.txt` + `verify.sh`）
+
+> 镜像内实际 pip 版本固化在 `/opt/agent/toolbox/versions.txt`（构建时 `pip3 freeze` 生成）；本表是摘要，冲突时以该文件 + `verify.sh` 为准。
 
 一键自查（镜像内）：`bash /opt/agent/toolbox/verify.sh`；宿主机用 `docker run --rm --entrypoint bash "${TAG:-tideweaver:v1}" /opt/agent/toolbox/verify.sh`（只读；缺失项或冒烟失败退出码非 0）。
 
 ```bash
 python3 -m pip show pwntools pycryptodome z3-solver requests | rg '^(Name|Version):'
+rg '^(pwntools|pycryptodome|z3-solver|requests|capstone)==' /opt/agent/toolbox/versions.txt
 node --version && npm --version && (pi --version 2>/dev/null || pi -v)
 gdb --version | head -1
 ```
 
-> 以上为 2026-12-13 镜像实测（构建 tag `tideweaver:v2`；发布 tag 以 `tideweaver:v1` 为准）；如与镜像内 `verify.sh` 输出不一致，以镜像为准并回填本表。
+> 本表为 2026-12-13 镜像实测摘要（构建 tag `tideweaver:v2`；发布 tag 以 `tideweaver:v1` 为准）；最终以镜像内 `versions.txt` + `verify.sh` 输出为准，冲突时回填本表。
 
 ## HTTP / 网络
 

@@ -50,10 +50,10 @@ RUN curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
     && rm -f /tmp/get-pip.py \
     && pip3 --version
 
-# 常用 python 库（pwn/rev 高频）
+# 常用 python 库（pwn/rev 高频）；按 2026-12-13 实测钉版本，避免重建漂移
 # capstone<6：bookworm 的 binwalk 依赖 5.x API；capstone 6 把 CS_ARCH_ARM64 改名，会把 binwalk 弄坏
 RUN pip3 install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
-      pwntools pycryptodome z3-solver requests 'capstone<6'
+      pwntools==4.15.1 pycryptodome==4.7.0 z3-solver==5.5.0.0 requests==2.34.2 'capstone<6'
 RUN python3 -c "import pwn, Crypto, z3, requests; print('py libs ok')"
 
 # 对齐比赛骨架版本（不要 latest）
@@ -89,6 +89,11 @@ COPY commander/               /opt/agent/commander/
 COPY system-prompt.md         /opt/agent/system-prompt.md
 COPY queue.json               /opt/agent/queue.json
 COPY toolbox/                 /opt/agent/toolbox/
+
+# 固化镜像内实际 pip 版本；inventory.md 以这个文件和 verify.sh 为准
+RUN pip3 freeze > /opt/agent/toolbox/versions.txt \
+    && grep -q '^pwntools==' /opt/agent/toolbox/versions.txt \
+    && grep -qE '^z3[-_]solver==' /opt/agent/toolbox/versions.txt
 
 # 技能必须落在 $HOME/.agents/skills/<name>/SKILL.md（平台 --skill <name> 按此解析）
 COPY skills/                  /root/.agents/skills/

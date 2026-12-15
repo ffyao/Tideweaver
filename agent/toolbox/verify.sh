@@ -36,6 +36,24 @@ else
   fail=$((fail + 1))
 fi
 
+say "== versions.txt =="
+VERSIONS=/opt/agent/toolbox/versions.txt
+if [ -f "$VERSIONS" ]; then
+  say "ok   $VERSIONS"
+  for pkg in pwntools pycryptodome z3-solver requests capstone; do
+    line=$(grep -iE "^${pkg//-/_}==|^${pkg}==" "$VERSIONS" 2>/dev/null | head -1 || true)
+    if [ -n "$line" ]; then
+      say "ok   $line"
+    else
+      say "MISSING $pkg in versions.txt"
+      fail=$((fail + 1))
+    fi
+  done
+else
+  say "MISSING versions.txt（构建时应由 pip3 freeze 生成）"
+  fail=$((fail + 1))
+fi
+
 say "== pwntools deps =="
 if have python3; then
   python3 - <<'PY' || fail=$((fail + 1))
