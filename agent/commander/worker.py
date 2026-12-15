@@ -12,7 +12,10 @@
   kill    <name> [--close]
   list
   status  <name>
-  sync                                  缓存题目列表（同族聚类用）
+  sync                                  只更新平台基线 queue.sync.json
+  triage --file approved.json           导入已确认分类 queue.json
+  report                               生成 JSON/Markdown/离线 HTML
+  closeout [--timeout 15]               停工位、补交、finish、出报告
   doctor [--timeout 90]                 自检：中文能否正确到达 agent（编码探针）
   peek    <name> [--lines 12] [--json]   看这个 worker 最近在干什么（读事件流）
   board   [--json]
@@ -38,7 +41,12 @@ import signal
 import subprocess
 import sys
 import time
+import math
+import re
+import leases
+from s4io import lock, read_json, write_json, write_text, append_json, event, redact
 from pathlib import Path
+from s4io import pid_alive, stop_tree
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -82,50 +90,33 @@ def ensure_dirs() -> None:
 
 
 def load_state() -> dict:
-    if STATE.exists():
-        try:
-            return json.loads(STATE.read_text(encoding="utf-8-sig"))
-        except Exception:  # noqa: BLE001
-            pass
-    return {"start_ts": now(), "solved": [], "given_up": [], "submitted": [], "parked": {}, "intel": []}
+    return read_json(STATE, {"start_ts": now(), "solved": [], "given_up": [],
+                            "submitted": [], "parked": {}, "intel": []})
 
 
 def save_state(st: dict) -> None:
     ensure_dirs()
-    STATE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    with lock(WS / ".s4-state.mutex"):
+        latest = read_json(STATE, None)
+        if latest is None:
+            latest = st
+        else:
+            # 不用陈旧快照覆盖 S3 的 solved/submitted/flags。
+            for key in ("parked", "intel", "audit", "tiers"):
+                if key in st:
+                    latest[key] = st[key]
+        write_json(STATE, latest)
 
 
 def append_fact(entry: dict) -> None:
     ensure_dirs()
-    with (BOARD / "facts.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    append_json(BOARD / "facts.jsonl", entry)
 
 
 def fact(uc: str, text: str, kind: str = "fact", src: str = "commander", **extra) -> None:
     append_fact({"ts": int(now()), "ch": uc, "kind": kind, "src": src, "text": text[:200], **extra})
 
 
-def pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-
-        SYNC = 0x00100000
-        h = ctypes.windll.kernel32.OpenProcess(SYNC, False, pid)
-        if not h:
-            return False
-        code = ctypes.c_ulong()
-        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(h)
-        if not ok:
-            return True  # 查不到就保守认为活着，避免误判成死掉又去重启
-        return code.value == 259  # STILL_ACTIVE
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 # ---------------------------------------------------------------- 档位（模型经济学）
@@ -181,37 +172,14 @@ def bump_tier_ledger(tier: str) -> None:
 
 
 def inbox_pending(name: str) -> int:
-    """还没被 runner 消费的插话条数（按 seq 对账，不看位置）。"""
-    d = run_dir(name)
-    p = d / "inbox.jsonl"
-    if not p.exists():
-        return 0
-    last_seq = int(load_status(name).get("last_seq") or 0)
-    n = 0
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            if int(json.loads(line).get("seq") or 0) > last_seq:
-                n += 1
-        except Exception:  # noqa: BLE001
-            n += 1
-    return n
+    from worker_runner import read_inbox
+    last = int(load_status(name).get("last_seq") or 0)
+    return sum(int(m["seq"]) > last for m in read_inbox(run_dir(name)))
 
 
 def claim_holder(uc: str) -> str | None:
-    """看这道题现在被谁挂牌（锁文件里的 worker 字段）。"""
-    if not CLAIMS.exists():
-        return None
-    for lock in CLAIMS.glob(f"{uc}.*.lock"):
-        try:
-            for line in lock.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("worker:"):
-                    return line.split(":", 1)[1].strip()
-        except Exception:  # noqa: BLE001
-            continue
-    return None
+    holders = leases.inspect(WS, uc)
+    return holders[0]["worker"] if holders else None
 
 
 def run_dir(name: str) -> Path:
@@ -219,19 +187,13 @@ def run_dir(name: str) -> Path:
 
 
 def load_status(name: str) -> dict:
-    p = run_dir(name) / "status.json"
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8-sig"))
-        except Exception:  # noqa: BLE001
-            pass
-    return {}
+    return read_json(run_dir(name) / "status.json", {})
 
 
 def save_status(name: str, st: dict) -> None:
     d = run_dir(name)
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "status.json").write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    with lock(d / ".status.mutex"):
+        write_json(d / "status.json", st)
 
 
 def all_names() -> list[str]:
@@ -337,6 +299,17 @@ def admission() -> dict:
 
 CHALLENGES_CACHE = WS / "challenges.json"
 QUEUE_FILE = WS / "queue.json"
+SYNC_FILE = WS / "queue.sync.json"
+
+
+def safe_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", value))
+
+
+def read_queue():
+    return read_json(QUEUE_FILE if QUEUE_FILE.exists() else SYNC_FILE, [])
+
+
 
 CATEGORY_HINTS = (("渗透", "pentest"), ("漏洞挖掘", "web"), ("漏洞利用", "pwn"),
                   ("密码", "crypto"), ("逆向", "rev"), ("综合", "mixed"))
@@ -383,7 +356,9 @@ def families() -> list[dict]:
 
 
 # ---------------------------------------------------------------- 任务书
-SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "arena"
+SKILL_DIR = Path(os.environ.get("ARENA_SKILL_DIR") or Path(__file__).resolve().parents[1] / "skills" / "arena")
+if not SKILL_DIR.exists():
+    SKILL_DIR = Path.home() / ".agents" / "skills" / "arena"
 PY = sys.executable or ("python" if os.name == "nt" else "python3")
 
 TOOLBOX_DIR = Path(os.environ.get("TOOLBOX_DIR")
@@ -427,20 +402,21 @@ MISSION_TEMPLATE = """你就是执行者（worker），**本消息本身就是�
 
 
 def build_mission(args: dict, uc: str) -> str:
-    if args.get("mission"):
-        return str(args["mission"])
-    if args.get("mission_file"):
-        return Path(args["mission_file"]).read_text(encoding="utf-8")
     extra = ""
     facts = read_facts(uc)
     if facts:
-        extra += "\n已知事实（来自黑板，直接采信）：\n" + "\n".join(f"- {f}" for f in facts[-8:])
-    handoff = WS / "notes" / uc / "handoff.md"
-    if handoff.exists():
-        extra += "\n上一次的交接单：\n" + handoff.read_text(encoding="utf-8", errors="replace")[:1500]
+        extra += "\n已有黑板记录（先核实再使用）：\n" + "\n".join(f"- {f}" for f in facts[-8:])
+    for filename in ("notes.md", "handoff.md"):
+        path = WS / "notes" / uc / filename
+        if path.exists():
+            extra += f"\n上一次的 {filename}：\n" + path.read_text(encoding="utf-8", errors="replace")[:1500]
     intel = load_state().get("intel") or []
     if intel:
         extra += "\n可迁移技巧：\n" + "\n".join(f"- {t}" for t in intel[-5:])
+    if args.get("mission"):
+        return str(args["mission"]) + extra
+    if args.get("mission_file"):
+        return Path(args["mission_file"]).read_text(encoding="utf-8") + extra
     return MISSION_TEMPLATE.format(envcard=environment_card(), uc=uc, title=args.get("title", ""),
                                    budget=args.get("budget", 1200),
                                    ws=WS, skill=SKILL_DIR, py=f'"{PY}"', extra=extra)
@@ -451,12 +427,12 @@ def read_facts(uc: str) -> list[str]:
     if not p.exists():
         return []
     out = []
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
         try:
             e = json.loads(line)
-        except Exception:  # noqa: BLE001
+        except (ValueError, TypeError):
             continue
-        if e.get("ch") == uc and e.get("kind") in ("fact", "fail", "intel"):
+        if e.get("ch") in (uc, "") and e.get("kind") in ("fact", "fail", "handoff"):
             out.append(f"[{e.get('kind')}] {e.get('text')}")
     return out
 
@@ -464,197 +440,181 @@ def read_facts(uc: str) -> list[str]:
 # ---------------------------------------------------------------- 子命令
 def cmd_spawn(a: dict) -> int:
     name, uc = a.get("name"), a.get("challenge")
-    if not name or not uc:
-        return emit({"ok": False, "error": "需要 --name 与 --challenge"}, CONFIG)
-
+    if not safe_id(name) or not safe_id(uc):
+        return emit({"ok": False, "error": "需要有效 --name 与 --challenge（字母、数字、._-）"}, CONFIG)
+    budget = int(a.get("budget", 1200))
+    if budget <= 0:
+        return emit({"ok": False, "error": "budget 必须为正数"}, CONFIG)
+    st = load_state()
+    start = min(now(), float(st.get("start_ts") or now()))
+    if ((WS / ".s4-closing.json").exists() or (WS / "closeout.json").exists()
+            or now() - start >= float(os.environ.get("WINDOW_S", 18000)) - float(os.environ.get("WRAPUP_S", 1200))):
+        return emit({"ok": False, "error": "已进入收口阶段，停止开新工位"}, TERMINAL)
     adm = admission()
     if not adm["ok"] and not a.get("force"):
-        return emit({"ok": False, "error": "资源准入未通过", "detail": adm["reasons"],
-                     "hint": "先 kill 一个 worker，或加 --force 强行开"}, CONFLICT)
-
-    live = [n for n in all_names() if load_status(n).get("state") == "running"]
+        return emit({"ok": False, "error": "资源准入未通过", "detail": adm["reasons"]}, CONFLICT)
+    live = [n for n in all_names()
+            if pid_alive(int(load_status(n).get("pid") or 0))
+            or pid_alive(int(load_status(n).get("round_pid") or 0))]
+    if name in live:
+        return emit({"ok": False, "error": "工位仍在运行，先停止再复用"}, CONFLICT)
     if len(live) >= MAX_WORKERS:
-        return emit({"ok": False, "error": f"worker 数已达上限 {MAX_WORKERS}", "live": live}, CONFLICT)
-
+        return emit({"ok": False, "error": "worker 数已达上限", "live": live}, CONFLICT)
     tier = str(a.get("tier") or ("smart" if a.get("model") else "flash")).lower()
     if tier not in TIERS:
-        return emit({"ok": False, "error": f"未知档位 {tier}", "tiers": sorted(TIERS)}, CONFIG)
-    ledger = tier_ledger(load_state())
-    live_smart = [n for n in live if load_status(n).get("tier") == "smart"]
-    if tier == "smart":
-        if len(live_smart) >= SMART_MAX_CONCURRENT and not a.get("force"):
-            return emit({"ok": False, "error": f"smart 档并发已满 {len(live_smart)}/{SMART_MAX_CONCURRENT}",
-                         "live_smart": live_smart,
-                         "hint": "sapper 的规矩：聪明脑子是稀缺资源，先让 flash 跑，确实卡住再升级"}, CONFLICT)
-        if ledger["smart_spawned"] >= SMART_MAX_SPAWNS and not a.get("force"):
-            return emit({"ok": False, "error": f"smart 档本轮配额已用完 {ledger['smart_spawned']}/{SMART_MAX_SPAWNS}",
-                         "hint": "把剩下的 smart 预算留给半场审计和终局翻案"}, CONFLICT)
-    if name in all_names() and load_status(name).get("state") == "running":
-        return emit({"ok": False, "error": f"{name} 已在运行", "hint": "先 kill 再 spawn"}, CONFLICT)
-
-    # 同一道题：允许叠加（共享事实），但**占用中的锁不能无声覆盖**（契约 ③ 3.1 的"抢"）
+        return emit({"ok": False, "error": "未知档位", "tiers": sorted(TIERS)}, CONFIG)
+    smart_live = sum(load_status(n).get("tier") == "smart" for n in live)
+    if tier == "smart" and not a.get("force"):
+        if smart_live >= SMART_MAX_CONCURRENT or tier_ledger(st)["smart_spawned"] >= SMART_MAX_SPAWNS:
+            return emit({"ok": False, "error": "smart 档并发或配额已满"}, CONFLICT)
+    mission = build_mission(a, uc)
+    queue = read_queue()
+    task = next((item for item in queue if item.get("id") == uc), {})
+    ttl = int(task.get("ttl_s") or a.get("budget", 1200))
     ensure_dirs()
-    st = load_state()
     if not STATE.exists():
         save_state(st)
-    holder = claim_holder(uc)
-    if holder and holder != name and load_status(holder).get("state") == "running" and not a.get("force"):
-        return emit({"ok": False, "error": f"{uc} 已被 {holder} 持有（租约未过期）",
-                     "hint": "要同题加角度请换一个 --name（共享黑板即可）；确定要抢就加 --force"}, CONFLICT)
-    (CLAIMS / f"{uc}.{name}.lock").write_text(
-        f"worker: {name}\nts: {int(now())}\nttl: {int(a.get('budget', 1200))}\n", encoding="utf-8")
-
-    mission = build_mission(a, uc)
-    d = run_dir(name)
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "mission.md").write_text(mission, encoding="utf-8")
-    out = (d / "stdout.log").open("w", encoding="utf-8")
-    err = (d / "stderr.log").open("w", encoding="utf-8")
-
-    budget = int(a.get("budget", 1200))
-    model = resolve_model(tier, a.get("model"))
-    env = {**os.environ, "ARENA_WORKSPACE": str(WS), "AGENT_CMD": agent_cmd_for(model)}
-
-    # 清掉上一轮的收件箱，避免旧插话串进新工位
-    (d / "inbox.jsonl").write_text("", encoding="utf-8")
-    runner = Path(__file__).resolve().parent / "worker_runner.py"
-    cmd = [sys.executable, str(runner), "--name", name, "--budget", str(budget)]
-    kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     try:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=str(WS), env=env, **kwargs)  # noqa: S603
-    except FileNotFoundError:
-        return emit({"ok": False, "error": f"找不到 python：{cmd[0]}"}, CONFIG)
-
-    prev = load_status(name)
-    save_status(name, {"state": "running", "pid": proc.pid, "challenge": uc, "started_ts": now(),
-                       "budget_s": budget, "tier": tier, "model": model,
-                       "cmd": agent_cmd_for(model), "runner": str(runner),
-                       "round": 0, "inbox_consumed": 0, "rounds": [],
-                       "restarts": prev.get("restarts", 0)})
+        previous = leases.acquire(WS, uc, name, ttl, bool(a.get("force")))
+    except RuntimeError:
+        return emit({"ok": False, "error": "题目已有未过期租约持有者，接管需要 --force"}, CONFLICT)
+    try:
+        for owner in previous:
+            if owner != name:
+                result = cmd_kill({"_pos": owner, "_quiet": True})
+                if result != OK:
+                    leases.release(WS, uc, name)
+                    return result
+        d = run_dir(name)
+        prev = load_status(name)
+        if prev:
+            history = {key: value for key, value in prev.items() if key not in ("cmd", "argv", "error")}
+            import metrics
+            history["tokens"] = metrics.log_tokens(d / "stdout.log")
+            append_json(RUNS / "history.jsonl", {"name": name, **history})
+        write_text(d / "mission.md", mission)
+        write_text(d / "inbox.jsonl", "")
+        model = resolve_model(tier, a.get("model"))
+        runner = Path(__file__).with_name("worker_runner.py")
+        env = {**os.environ, "ARENA_WORKSPACE": str(WS), "AGENT_CMD": agent_cmd_for(model)}
+        cmd = [sys.executable, str(runner), "--name", name, "--budget", str(budget)]
+        initial = {"state": "running", "pid": 0, "challenge": uc, "started_ts": now(),
+                   "budget_s": budget, "lease_ttl": ttl, "tier": tier, "model": model, "cmd": agent_cmd_for(model),
+                   "runner": str(runner), "round": 0, "last_seq": 0, "inbox_consumed": 0,
+                   "rounds": [], "restarts": 0}
+        kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired):
+        leases.release(WS, uc, name)
+        raise
+    try:
+        with lock(d / ".status.mutex"):
+            write_json(d / "status.json", initial)
+            with (d / "stdout.log").open("w", encoding="utf-8") as out, (d / "stderr.log").open("w", encoding="utf-8") as err:
+                proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=str(WS), env=env, **kwargs)
+            initial["pid"] = proc.pid
+            write_json(d / "status.json", initial)
+    except OSError:
+        initial.update(state="failed", ended_ts=now())
+        save_status(name, initial)
+        leases.release(WS, uc, name)
+        event(WS, "worker", name, "spawn", "failed", "工位启动失败")
+        return emit({"ok": False, "error": "工位启动失败，见脱敏日志"}, CONFIG)
     bump_tier_ledger(tier)
-    fact(uc, f"{name} 开工（{tier}/{model or '默认'}，预算 {budget}s）", kind="intent", src="commander")
+    fact(uc, f"{name} 开工（{tier}，预算 {budget}s）", kind="intent", src="commander")
     return emit({"ok": True, "name": name, "pid": proc.pid, "challenge": uc, "budget_s": budget,
-                 "tier": tier, "model": model, "admission": {k: adm[k] for k in ("mem_pct", "load1", "count_429")}})
+                 "tier": tier, "model": model, "ttl_s": ttl,
+                 "admission": {k: adm[k] for k in ("mem_pct", "load1", "count_429")}})
 
 
 def cmd_kill(a: dict) -> int:
     name = a.get("_pos")
-    if not name:
-        return emit({"ok": False, "error": "需要 worker 名字"}, CONFIG)
-    st = load_status(name)
-    pid = int(st.get("pid") or 0)
-    killed = False
-    # 先写终态，再发信号：否则 runner 可能在信号后把 "killed" 覆盖成 "exited"，watchdog 又会把它重启
-    st.update({"state": "killed", "ended_ts": now()})
-    save_status(name, st)
-    round_pid = int(st.get("round_pid") or 0)
-    if pid_alive(round_pid) and round_pid != pid:
-        try:
-            if os.name != "nt":
-                os.killpg(os.getpgid(round_pid), signal.SIGTERM)
-            else:
-                subprocess.run(["taskkill", "/PID", str(round_pid), "/T", "/F"], capture_output=True)
-        except Exception:  # noqa: BLE001
-            pass
-    if pid_alive(pid):
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-            else:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            killed = True
-        except Exception as exc:  # noqa: BLE001
-            return emit({"ok": False, "error": f"kill 失败：{exc}"}, FAIL)
-    # 等 runner 真正退出后再落一次终态：否则它可能在上面那次写之后把 status 改回 exited
-    for _ in range(30):
-        if not pid_alive(pid) and not pid_alive(round_pid):
-            break
-        time.sleep(0.1)
-    st.update({"state": "killed", "ended_ts": now()})
-    save_status(name, st)
+    if not safe_id(name):
+        return emit({"ok": False, "error": "需要有效工位名"}, CONFIG)
+    d = run_dir(name)
+    with lock(d / ".status.mutex"):
+        st = load_status(name)
+        if not st:
+            return OK if a.get("_quiet") else emit({"ok": False, "error": "工位不存在"}, FAIL)
+        generation = st.get("started_ts")
+        pids = {int(st.get(k) or 0) for k in ("pid", "round_pid")}
+        st.update(state="killed", ended_ts=now())
+        write_json(d / "status.json", st)
+    killed = any(pid_alive(pid) for pid in pids)
+    stopped = [stop_tree(pid) for pid in pids]
+    if not all(stopped):
+        event(WS, "worker", name, "stop_failed", "killed", "工位进程停止未确认")
+        return emit({"ok": False, "error": "进程停止未确认，租约保留"}, FAIL)
+    with lock(d / ".status.mutex"):
+        latest = load_status(name)
+        if latest.get("started_ts") == generation:
+            latest.update(state="killed", ended_ts=latest.get("ended_ts") or now())
+            write_json(d / "status.json", latest)
     uc = st.get("challenge")
     if uc:
-        for lock in CLAIMS.glob(f"{uc}.{name}.lock"):
-            lock.unlink(missing_ok=True)
+        leases.release(WS, uc, name)
+    closed = False
     if a.get("close") and uc:
-        solver = Path(__file__).resolve().parents[1] / "skills" / "arena" / "scripts" / "solver.py"
-        try:
-            subprocess.run([sys.executable, str(solver), "close", uc], capture_output=True, timeout=60)
-        except Exception:  # noqa: BLE001
-            pass
-    return emit({"ok": True, "name": name, "killed": killed, "closed": bool(a.get("close")), "challenge": uc})
+        result = subprocess.run([sys.executable, str(SKILL_DIR / "scripts" / "solver.py"), "close", uc],
+                                capture_output=True, timeout=15)
+        closed = result.returncode == 0
+    return OK if a.get("_quiet") else emit({"ok": True, "name": name, "killed": killed,
+                                           "closed": closed, "challenge": uc})
 
 
 def cmd_status(a: dict) -> int:
     name = a.get("_pos")
-    st = load_status(name or "")
+    if not safe_id(name):
+        return emit({"ok": False, "error": "需要有效工位名"}, CONFIG)
+    st = load_status(name)
     if not st:
-        return emit({"ok": False, "error": f"没有 {name}"}, FAIL)
-    st["alive"] = pid_alive(int(st.get("pid") or 0)) if st.get("state") == "running" else False
-    if st.get("state") == "running" and not st["alive"]:
-        st["state"] = "exited"
-        save_status(name, st)
-    return emit({"ok": True, **st})
+        return emit({"ok": False, "error": "工位不存在"}, FAIL)
+    alive = pid_alive(int(st.get("pid") or 0))
+    conflict = (st.get("state") == "running") != alive
+    return emit({"ok": True, **st, "alive": alive, "state_conflict": conflict,
+                 "verification": "不通过" if conflict else "记录一致"})
 
 
 def cmd_list(_: dict) -> int:
     rows = []
     for name in all_names():
         st = load_status(name)
-        alive = pid_alive(int(st.get("pid") or 0)) if st.get("state") == "running" else False
-        if st.get("state") == "running" and not alive:
-            st["state"] = "exited"
-            save_status(name, st)
+        alive = pid_alive(int(st.get("pid") or 0))
+        end = float(st.get("ended_ts") or now())
         rows.append({"name": name, "state": st.get("state"), "challenge": st.get("challenge"),
                      "tier": st.get("tier") or "flash", "round": st.get("round") or 0,
-                     "inbox": inbox_pending(name),
-                     "pid": st.get("pid"), "elapsed_s": int(now() - float(st.get("started_ts") or now())),
+                     "inbox": inbox_pending(name), "alive": alive,
+                     "state_conflict": (st.get("state") == "running") != alive,
+                     "pid": st.get("pid"), "elapsed_s": max(0, int(end-float(st.get("started_ts") or end))),
                      "budget_s": st.get("budget_s"), "restarts": st.get("restarts", 0)})
     return emit({"ok": True, "count": len(rows), "workers": rows})
 
 
 def cmd_msg(a: dict) -> int:
-    """给运行中的工位插话：写进收件箱，必要时打断当前这一轮（sapper 的 msg 等价物）。"""
-    name = a.get("_pos")
-    text = a.get("_pos2") or a.get("text")
-    if not name or not text:
-        return emit({"ok": False, "error": "用法：msg <worker> \"内容\" [--no-interrupt]"}, CONFIG)
+    from worker_runner import read_inbox
+    name, text = a.get("_pos"), a.get("_pos2") or a.get("text")
+    if not safe_id(name) or not text:
+        return emit({"ok": False, "error": '用法：msg <worker> "内容" [--no-interrupt]'}, CONFIG)
     st = load_status(name)
     if not st:
-        return emit({"ok": False, "error": f"没有 {name}"}, FAIL)
+        return emit({"ok": False, "error": "工位不存在"}, FAIL)
     d = run_dir(name)
-    d.mkdir(parents=True, exist_ok=True)
-    # seq 单调递增：runner 按 last_seq 取增量，重复读不会重复执行，重启后也不会漏
-    last = 0
-    inbox = d / "inbox.jsonl"
-    if inbox.exists():
-        for line in inbox.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                last = max(last, int(json.loads(line).get("seq") or 0))
-            except Exception:  # noqa: BLE001
-                continue
+    existing = read_inbox(d)
+    last = max([int(st.get("last_seq") or 0)] + [int(m["seq"]) for m in existing])
     entry = {"seq": last + 1, "ts": now(), "src": "commander", "text": str(text)[:2000]}
-    with inbox.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-
+    append_json(d / "inbox.jsonl", entry)
     interrupted = False
-    round_pid = int(st.get("round_pid") or 0)
-    if st.get("state") == "running" and not a.get("no_interrupt") and pid_alive(round_pid):
-        try:
+    with lock(d / ".status.mutex"):
+        current = load_status(name)
+        pid = int(current.get("round_pid") or 0)
+        if current.get("state") == "running" and not a.get("no_interrupt") and pid_alive(pid):
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(round_pid), "/T", "/F"], capture_output=True)
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=5)
             else:
-                os.kill(round_pid, signal.SIGINT)   # pi 收到 SIGINT 结束本轮，runner 带插话开下一轮
+                os.kill(pid, signal.SIGINT)
             interrupted = True
-        except Exception as exc:  # noqa: BLE001
-            return emit({"ok": False, "error": f"插话已写入，但打断本轮失败：{exc}"}, FAIL)
-    fact(st.get("challenge") or "", f"指挥官插话给 {name}：{str(text)[:120]}", kind="intent", src="commander")
+    fact(st.get("challenge") or "", f"指挥官消息已送达 {name}（seq={entry['seq']}）", kind="intent")
     return emit({"ok": True, "name": name, "challenge": st.get("challenge"), "seq": entry["seq"],
-                 "interrupted": interrupted, "round": st.get("round"),
-                 "note": "已写入 inbox.jsonl；interrupted=true 表示当前轮被打断、下一轮会带着这条插话开始"})
+                 "interrupted": interrupted, "round": st.get("round")})
 
 
 def cmd_board(a: dict) -> int:
@@ -666,7 +626,7 @@ def cmd_board(a: dict) -> int:
         rows.append({"name": name, "state": s.get("state"), "challenge": s.get("challenge"),
                      "tier": s.get("tier") or "flash", "round": s.get("round") or 0,
                      "model": s.get("model"), "inbox": inbox_pending(name),
-                     "elapsed_s": int(now() - float(s.get("started_ts") or now())), "last": last})
+                     "elapsed_s": int(float(s.get("ended_ts") or now()) - float(s.get("started_ts") or now())), "last": last})
     claims = [p.name for p in CLAIMS.glob("*.lock")] if CLAIMS.exists() else []
     start = float(st.get("start_ts") or now())
     window = float(os.environ.get("WINDOW_S", 5 * 3600))
@@ -686,14 +646,22 @@ def cmd_board(a: dict) -> int:
                        "smart_spawned": tier_ledger(st)["smart_spawned"],
                        "smart_max_spawns": SMART_MAX_SPAWNS},
              "families": families()}
+    import metrics
+    snap = metrics.refresh(WS)
+    board["metrics"] = snap
+    board["global_facts"] = read_facts("")
     if a.get("json"):
         return emit({"ok": True, **board})
     lines = [f"== board @ {time.strftime('%H:%M:%S', time.localtime(board['now']))} ==",
-             f"已解 {board['solved']} / 已交 {board['submitted']} / 已弃 {board['given_up']} / 封存 {len(board['parked'])}"]
+             f"旧账已解 {board['solved']} / 已交 {board['submitted']}（不代表整题完成） / 封存 {len(board['parked'])}",
+             f"完整题 {snap['flags']['full_challenges']} / 确认 Flag {snap['flags']['confirmed']}", metrics.format_line(snap),
+             f"异常事件 {snap['exceptions']['count']} 次；涉及 {snap['exceptions']['workers']} 个工位"]
     for w in rows:
         mark = "g" if w.get("tier") == "smart" else "w"
         tail = f"r{w.get('round', 0)}" + (f" +{w['inbox']}条未读" if w.get("inbox") else "")
         lines.append(f"  {w['name']:<8} {w['state']:<8} {mark} {str(w['challenge'])[:8]:<10} {w['elapsed_s']:>5}s {tail:<12} {w.get('last','')[:50]}")
+    if board["global_facts"]:
+        lines.append("全局：" + " | ".join(redact(x) for x in board["global_facts"][-3:]))
     if board["parked"]:
         lines.append("封存：" + ", ".join(p[:8] for p in board["parked"]))
     tinfo = board["tiers"]
@@ -703,7 +671,7 @@ def cmd_board(a: dict) -> int:
         lines.append("情报：" + " | ".join(board["intel"][-3:]))
     fams = [f for f in board.get("families") or [] if f["total"] > 1]
     if fams:
-        lines.append("同族：" + " | ".join(
+        lines.append("同族（旧账口径，不代表完整题）：" + " | ".join(
             f"{f['family']}(已解 {f['solved']}/{f['total']})" for f in fams))
     if board.get("halftime_due"):
         lines.append(">>> 半场到了：执行 worker.py audit 做一次全局审计（解封判断 + 便宜分排查 + 情报补广播）")
@@ -759,7 +727,7 @@ def render_events(path: Path, limit: int = 12) -> list[str]:
         if not line:
             continue
         if not line.startswith("{"):
-            out.append("· " + _short(line, 120))
+            out.append("· " + _short(redact(line), 120))
             continue
         try:
             e = json.loads(line)
@@ -769,7 +737,7 @@ def render_events(path: Path, limit: int = 12) -> list[str]:
         if typ == "tool_execution_start":
             name = e.get("toolName") or e.get("name") or e.get("tool") or "tool"
             args = e.get("args") or e.get("input") or {}
-            out.append(f"→ {name}({_short(args, 90)})")
+            out.append(f"→ {redact(name)}({_short(redact(json.dumps(args, ensure_ascii=False)), 90)})")
         elif typ == "tool_execution_end":
             ok = e.get("isError") is not True
             ms = e.get("durationMs")
@@ -784,7 +752,7 @@ def render_events(path: Path, limit: int = 12) -> list[str]:
                 elif isinstance(content, str):
                     text = content
                 if text.strip():
-                    out.append("说: " + _short(text, 110))
+                    out.append("说: " + _short(redact(text), 110))
         elif typ == "turn_start":
             out.append("— 新回合 —")
     return out[-limit:]
@@ -793,7 +761,7 @@ def render_events(path: Path, limit: int = 12) -> list[str]:
 def cmd_peek(a: dict) -> int:
     """像 sapper 的 peek：看这个 worker 最近在干什么（不需要等它退出）。"""
     name = a.get("_pos")
-    if not name:
+    if not safe_id(name):
         return emit({"ok": False, "error": "用法：peek <name> [--lines 12]"}, CONFIG)
     limit = int(a.get("lines", 12))
     items = render_events(run_dir(name) / "stdout.log", limit)
@@ -809,50 +777,60 @@ def cmd_peek(a: dict) -> int:
 
 
 def cmd_sync(_: dict) -> int:
-    """把平台题目列表缓存到 challenges.json（供同族聚类用）。"""
-    solver = Path(__file__).resolve().parents[1] / "skills" / "arena" / "scripts" / "solver.py"
-    if not solver.exists():
-        return emit({"ok": False, "error": f"找不到 {solver}"}, CONFIG)
-    try:
-        r = subprocess.run([sys.executable, str(solver), "list"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=120)
-    except Exception as exc:  # noqa: BLE001
-        return emit({"ok": False, "error": f"调用 solver.py 失败：{exc}"}, FAIL)
-    out = (r.stdout or "").strip().splitlines()
-    data = {}
-    for line in reversed(out):
-        try:
-            data = json.loads(line)
-            break
-        except Exception:  # noqa: BLE001
-            continue
-    if not data.get("ok"):
-        return emit({"ok": False, "error": "solver.py list 未返回 ok", "detail": (r.stderr or "")[-300:]}, FAIL)
-    items = [{"unique_code": c["unique_code"], "title": c.get("title"), "points": c.get("points"),
-              "data_plane": c.get("data_plane"), "is_completed": c.get("is_completed")}
-             for c in data.get("challenges") or []]
-    CHALLENGES_CACHE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # 队列也一并落盘：needs_env 由 data_plane 反推，priority 用分数（契约 ④ 4.4 的字段终于有人生产了）
+    """同步只写平台基线，不覆盖 S2/S4 已确认的分类队列。"""
+    solver = SKILL_DIR / "scripts" / "solver.py"
+    r = subprocess.run([sys.executable, str(solver), "list"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=120)
+    data = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+    if r.returncode or not data.get("ok"):
+        return emit({"ok": False, "error": "solver list 未成功，原缓存保持不变"}, FAIL)
+    items = data.get("challenges") or []
     queue = []
     for it in items:
-        if it.get("is_completed"):
-            continue
-        queue.append({
-            "id": it["unique_code"],
-            "name": it.get("title") or it["unique_code"],
-            "category": guess_category(it.get("title") or ""),
-            "needs_env": bool(it.get("data_plane")),
-            "priority": round(float(it.get("points") or 0) / 1000.0, 2),
-        })
-    queue.sort(key=lambda q: -q["priority"])
-    QUEUE_FILE.write_text(json.dumps(queue, ensure_ascii=False, indent=2), encoding="utf-8")
-    fams = families()
+        if not safe_id(it.get("unique_code")):
+            return emit({"ok": False, "error": "平台基线含无效编号"}, CONFIG)
+        queue.append({"id": it["unique_code"], "name": it.get("title") or it["unique_code"],
+                      "points": it.get("points"), "data_plane": it.get("data_plane"),
+                      "is_completed": it.get("is_completed")})
+    write_json(CHALLENGES_CACHE, items)
+    write_json(SYNC_FILE, queue)
     return emit({"ok": True, "count": len(items), "queued": len(queue),
-                 "cached": str(CHALLENGES_CACHE), "queue": str(QUEUE_FILE),
-                 "needs_env": sum(1 for q in queue if q["needs_env"]),
-                 "offline": sum(1 for q in queue if not q["needs_env"]),
-                 "families": [{"family": f["family"], "total": f["total"], "solved": f["solved"]} for f in fams]})
+                 "cached": str(CHALLENGES_CACHE), "queue": str(SYNC_FILE)})
+
+
+def cmd_triage(a: dict) -> int:
+    """导入 S2/S1 确认的分类清单；不自行发明分类和优先级。"""
+    path = a.get("file")
+    if not path:
+        return emit({"ok": False, "error": "triage --file <已确认的分类.json>"}, CONFIG)
+    items = read_json(Path(path))
+    baseline = {it["id"]: it for it in read_json(SYNC_FILE, [])}
+    if not isinstance(items, list):
+        raise ValueError("分类清单必须为数组")
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or not set(item) <= {"id", "name", "category", "needs_env", "priority", "estimate_min", "ttl_s"}:
+            raise ValueError("分类字段不符合契约")
+        uc = item.get("id")
+        if uc not in baseline or uc in seen or not item.get("name"):
+            raise ValueError("分类编号缺失、重复或尚无同步基线")
+        if item.get("category") not in {"web", "pwn", "crypto", "rev", "misc", "mixed"}:
+            raise ValueError("分类不在 v1.1 枚举中")
+        if type(item.get("needs_env")) is not bool:
+            raise ValueError("needs_env 必须为布尔值")
+        source_env = baseline[uc].get("data_plane")
+        if isinstance(source_env, bool) and source_env != item["needs_env"]:
+            raise ValueError("环境类型与平台基线冲突")
+        for key in ("priority", "estimate_min", "ttl_s"):
+            value = item.get(key)
+            if key == "priority" or value is not None:
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (key != "priority" and value <= 0):
+                    raise ValueError("分类数值必须有限且有效")
+        if "ttl_s" in item and type(item["ttl_s"]) is not int:
+            raise ValueError("ttl_s 必须为正整数秒")
+        seen.add(uc)
+    write_json(QUEUE_FILE, items)
+    return emit({"ok": True, "queued": len(items), "queue": str(QUEUE_FILE)})
 
 
 def cmd_hint(a: dict) -> int:
@@ -957,7 +935,7 @@ def parse(argv: list[str]) -> tuple[str, dict]:
     while i < len(rest):
         tok = rest[i]
         if tok.startswith("--"):
-            key = tok[2:]
+            key = tok[2:].replace("-", "_")
             if "=" in key:
                 k, v = key.split("=", 1)
                 opts[k] = v
@@ -976,16 +954,44 @@ def parse(argv: list[str]) -> tuple[str, dict]:
     return cmd, opts
 
 
+def cmd_report(_: dict) -> int:
+    import metrics
+    import report
+    st = load_state()
+    stamp = now()
+    existing = read_json(WS / "summary.json", {}) or {}
+    summary = {**existing, "wrapped_ts": existing.get("wrapped_ts", int(stamp)),
+               "left_s": int(float(os.environ.get("WINDOW_S", 18000)) - (stamp - float(st.get("start_ts") or stamp))),
+               "solved": st.get("solved") or [], "submitted": st.get("submitted") or [],
+               "given_up": st.get("given_up") or [], "parked": list((st.get("parked") or {}).keys())}
+    paths = report.write_reports(WS, summary, metrics.refresh(WS))
+    return emit({"ok": True, "reports": paths})
+
+
+def cmd_closeout(a: dict) -> int:
+    from closeout import run
+    summary = run(WS, timeout=float(a.get("timeout", 15)))
+    return emit({"ok": True, "summary": summary})
+
+
 COMMANDS = {"spawn": cmd_spawn, "kill": cmd_kill, "list": cmd_list, "status": cmd_status,
-            "board": cmd_board, "audit": cmd_audit, "sync": cmd_sync, "doctor": cmd_doctor, "peek": cmd_peek, "hint": cmd_hint, "msg": cmd_msg, "park": cmd_park, "unpark": cmd_unpark,
-            "intel": cmd_intel}
+            "board": cmd_board, "audit": cmd_audit, "sync": cmd_sync, "triage": cmd_triage, "doctor": cmd_doctor, "peek": cmd_peek, "hint": cmd_hint, "msg": cmd_msg, "park": cmd_park, "unpark": cmd_unpark,
+            "intel": cmd_intel, "report": cmd_report, "closeout": cmd_closeout}
 
 
 def main(argv: list[str]) -> int:
     cmd, opts = parse(argv)
     if cmd not in COMMANDS:
         return emit({"ok": False, "error": "未知子命令", "commands": sorted(COMMANDS)}, CONFIG)
-    return COMMANDS[cmd](opts)
+    try:
+        if cmd in {"spawn", "kill", "msg", "sync", "triage", "park", "unpark", "intel", "audit", "hint", "report"}:
+            with lock(WS / ".s4-control.mutex"):
+                return COMMANDS[cmd](opts)
+        return COMMANDS[cmd](opts)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        event(WS, "worker", opts.get("name") or opts.get("_pos") or "", type(exc).__name__,
+              "failed", f"{cmd} 操作失败；配置、数据或子进程异常")
+        return emit({"ok": False, "error": f"{cmd} 操作失败（{type(exc).__name__}），原始详情不输出"}, CONFIG)
 
 
 if __name__ == "__main__":

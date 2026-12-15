@@ -35,6 +35,9 @@ import sys
 import time
 from pathlib import Path
 
+from s4io import TERMINAL, lock, read_json, write_json, stop_tree
+from leases import owned, release, renew
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -66,40 +69,72 @@ def split_cmd(cmd: str) -> list[str]:
 
 def load_json(p: Path, default):
     try:
-        if p.exists():
-            return json.loads(p.read_text(encoding="utf-8-sig"))
-    except Exception:  # noqa: BLE001
-        pass
-    return default
+        value = read_json(p, default)
+        return value if isinstance(value, dict) else default
+    except Exception:  # malformed concurrent/legacy file fails closed to default
+        return default
 
 
-def save_status(d: Path, st: dict) -> None:
-    tmp = d / "status.json.tmp"
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(d / "status.json")  # 原子替换，避免 worker.py 读到半个文件
+def save_status(d: Path, changes: dict, generation: float | None = None) -> dict:
+    """Merge under the shared status lock; terminal/new generation always wins."""
+    with lock(d / ".status.mutex"):
+        current = load_json(d / "status.json", {})
+        if generation is not None and float(current.get("started_ts") or 0) != generation:
+            return current
+        if current.get("state") in TERMINAL:
+            return current
+        if current.get("ended_ts") and changes.get("ended_ts"):
+            changes = {**changes, "ended_ts": max(float(current["ended_ts"]), float(changes["ended_ts"]))}
+        current.update(changes)
+        write_json(d / "status.json", current)
+        return current
+
+
+def finish_round(d: Path, generation: float, ended: float, code: int | None) -> dict:
+    """Record child exit even if watchdog has already made the run terminal."""
+    with lock(d / ".status.mutex"):
+        current = load_json(d / "status.json", {})
+        if float(current.get("started_ts") or 0) != generation:
+            return current
+        rounds = list(current.get("rounds") or [])
+        if rounds:
+            rounds[-1].update({"ended_ts": ended, "exit_code": code})
+        current.update({"rounds": rounds, "round_pid": 0})
+        write_json(d / "status.json", current)
+        return current
+
+
+def release_generation(d: Path, uc: str, name: str, generation: float) -> None:
+    with lock(d / ".status.mutex"):
+        current = load_json(d / "status.json", {})
+        if float(current.get("started_ts") or 0) == generation:
+            release(WS, uc, name)
 
 
 def read_inbox(d: Path) -> list[dict]:
-    """读收件箱，补齐 seq。
-
-    seq 是唯一的消费凭据：runner 记 last_seq，只取更大的。
-    老文件（没有 seq 的行）按行号兜底，保证升级后不会重复执行历史插话。
-    """
-    p = d / "inbox.jsonl"
+    """Read complete lines under the writer's lock; seq is the only acknowledgement."""
+    path = d / "inbox.jsonl"
+    if not path.exists():
+        return []
+    with lock(path.with_suffix(path.suffix + ".mutex")):
+        text = path.read_text(encoding="utf-8", errors="replace")
     out = []
-    if not p.exists():
-        return out
-    for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        line = line.strip()
-        if not line:
+    for index, raw in enumerate(text.splitlines(keepends=True), 1):
+        if not raw.endswith("\n") or not raw.strip():
             continue
         try:
-            item = json.loads(line)
-        except Exception:  # noqa: BLE001
-            item = {"ts": int(time.time()), "text": line}
-        if not int(item.get("seq") or 0):
-            item["seq"] = idx
-        out.append(item)
+            item = json.loads(raw)
+        except ValueError:
+            # A partial JSON message is never treated as a legacy plain-text order.
+            if raw.lstrip().startswith(("{", "[")):
+                continue
+            item = {"ts": time.time(), "text": raw.strip()}
+        if not isinstance(item, dict):
+            continue
+        seq = item.get("seq", index)
+        if type(seq) is not int or seq <= 0:
+            continue
+        out.append({**item, "seq": seq})
     return out
 
 
@@ -146,13 +181,10 @@ def main(argv: list[str]) -> int:
         return 2
 
     st = load_json(d / "status.json", {})
-    if budget_arg is not None:
-        # 被 watchdog 用"剩余预算"重启：从现在起算这段剩余时间，不能把已过去的再减一遍
-        started = time.time()
-        budget = float(budget_arg)
-    else:
-        started = float(st.get("started_ts") or time.time())
-        budget = float(st.get("budget_s") or 1200)
+    # A watchdog restart must retain the first generation's absolute deadline.
+    started = float(st.get("started_ts") or time.time())
+    budget = float(st.get("budget_s") or budget_arg or 1200)
+    generation = started
     last_seq = int(st.get("last_seq") or 0)
     round_no = int(st.get("round") or 0)
 
@@ -160,96 +192,116 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, _on_term)
 
     cmd = split_cmd(AGENT_CMD)
+    if not cmd:
+        save_status(d, {"state": "failed", "error": "AGENT_CMD 为空", "ended_ts": time.time()}, generation)
+        return 2
     if cmd and any("pi-coding-agent" in x or x.lower().endswith(("pi", "pi.cmd")) for x in cmd):
         if "--mode" not in cmd and os.environ.get("PI_MODE_JSON", "1") == "1":
             cmd += ["--mode", "json"]
 
+    size_before = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
+    stopped, timed_out = False, False
     while round_no < MAX_ROUNDS and not _STOP["flag"]:
+        current = load_json(d / "status.json", {})
+        uc = str(current.get("challenge") or "")
+        if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
+                or not owned(WS, uc, name)):
+            stopped = True
+            break
         remaining = budget - (time.time() - started)
         if remaining <= 5:
-            # 预算用尽：交给 watchdog 判 timeout（它按 status 的 elapsed 和 budget 算），
-            # 这里只落一个明确状态，不假装"正常收工"
-            st.update({"state": "budget_over", "ended_ts": time.time()})
-            save_status(d, st)
+            save_status(d, {"state": "budget_over", "ended_ts": time.time()}, generation)
+            release_generation(d, uc, name, generation)
             return 0
         round_no += 1
         msgs_all = read_inbox(d)
         fresh = [m for m in msgs_all if int(m["seq"]) > last_seq]
         if fresh:
-            # 交出去就算"已送达"：board 不会一直显示未读，同一轮重启也不会重复喂同一条
             last_seq = max(int(m["seq"]) for m in fresh)
-        prompt = compose_prompt(mission, fresh, round_no)
-
-        out = (d / "stdout.log").open("a", encoding="utf-8")
-        err = (d / "stderr.log").open("a", encoding="utf-8")
-        size_before = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
-        t0 = time.time()
+        prompt, t0 = compose_prompt(mission, fresh, round_no), time.time()
+        out, err = (d / "stdout.log").open("a", encoding="utf-8"), (d / "stderr.log").open("a", encoding="utf-8")
         kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         try:
-            proc = subprocess.Popen(cmd + [prompt], stdout=out, stderr=err, cwd=str(WS), **kwargs)  # noqa: S603
-        except FileNotFoundError:
-            st.update({"state": "failed", "error": f"找不到 AGENT_CMD：{cmd[0]}", "ended_ts": time.time()})
-            save_status(d, st)
+            # No child may start after a terminal/generation/lease transition.
+            with lock(d / ".status.mutex"):
+                current = load_json(d / "status.json", {})
+                if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
+                        or not renew(WS, str(current.get("challenge") or ""), name)):
+                    stopped = True
+                    break
+                proc = subprocess.Popen(cmd + [prompt], stdout=out, stderr=err, cwd=str(WS), **kwargs)  # noqa: S603
+                rounds = list(current.get("rounds") or []) + [{"round": round_no, "started_ts": t0, "msgs": len(fresh)}]
+                current.update({"state": "running", "pid": os.getpid(), "round_pid": proc.pid, "round": round_no,
+                                "last_seq": last_seq, "round_started_ts": t0, "rounds": rounds})
+                write_json(d / "status.json", current)
+        except OSError:
+            out.close(); err.close()
+            save_status(d, {"state": "failed", "error": "agent 启动失败", "ended_ts": time.time()}, generation)
+            release_generation(d, uc, name, generation)
             return 2
-
-        st.update({"state": "running", "pid": os.getpid(), "round_pid": proc.pid, "round": round_no,
-                   "last_seq": last_seq, "round_started_ts": t0,
-                   "rounds": st.get("rounds", []) + [{"round": round_no, "started_ts": t0,
-                                                      "msgs": len(fresh)}]})
-        save_status(d, st)
-
-        per_round = min(remaining, ROUND_S) if ROUND_S > 0 else remaining
-        try:
-            proc.wait(timeout=per_round)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc)
-            st.update({"state": "round_timeout"})
-            save_status(d, st)
         finally:
-            out.close()
-            err.close()
-
-        if msgs_all:
-            last_seq = max(int(m["seq"]) for m in msgs_all)
-        st["last_seq"] = last_seq
-        save_status(d, st)   # 先把"这条插话已消费"落盘，别让 board 一直显示未读
+            if stopped:
+                out.close(); err.close()
+        if stopped:
+            break
+        deadline = time.monotonic() + (min(remaining, ROUND_S) if ROUND_S > 0 else remaining)
+        ttl = float(current.get("lease_ttl") or budget)
+        heartbeat = time.monotonic() + min(60., max(.1, ttl / 2))
+        try:
+            while proc.poll() is None and not _STOP["flag"]:
+                current = load_json(d / "status.json", {})
+                if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
+                        or not owned(WS, str(current.get("challenge") or ""), name)):
+                    stopped = True; _kill_tree(proc); break
+                if time.monotonic() >= deadline:
+                    timed_out = True; _kill_tree(proc); break
+                if time.monotonic() >= heartbeat:
+                    if not renew(WS, str(current.get("challenge") or ""), name):
+                        stopped = True; _kill_tree(proc); break
+                    save_status(d, {"heartbeat_ts": time.time()}, generation)
+                    heartbeat = time.monotonic() + min(60., max(.1, ttl / 2))
+                time.sleep(.1)
+        finally:
+            if _STOP["flag"] and proc.poll() is None:
+                stopped = True
+                _kill_tree(proc)
+            out.close(); err.close()
+        code, ended = proc.poll(), time.time()
+        if code is None:
+            _kill_tree(proc)
+            code = proc.poll()
+        latest = finish_round(d, generation, ended, code)
+        if latest.get("state") not in TERMINAL:
+            save_status(d, {"last_seq": last_seq, "round": round_no,
+                            **({"state": "round_timeout"} if timed_out else {})}, generation)
+        if stopped or _STOP["flag"] or timed_out:
+            break
         msgs_now = read_inbox(d)
         if any(int(m["seq"]) > last_seq for m in msgs_now):
-            # 有新插话：清空"本轮结束"状态，继续下一轮
-            st["state"] = "running"
-            save_status(d, st)
             continue
-        if proc.returncode == 0:
-            break
-        if not any(int(m["seq"]) > last_seq for m in msgs_now) and proc.returncode != 0:
-            # 非零退出且没有新指令：交给 watchdog 的重启逻辑（它会看 stdout 是否有产出）
+        if code == 0:
             break
 
-    st = load_json(d / "status.json", st)
-    if st.get("state") in ("killed", "timeout", "wrapped"):
-        return 0   # worker.py kill / watchdog 预算杀已经写了终态，不许被 runner 覆盖
+    latest = load_json(d / "status.json", st)
+    if float(latest.get("started_ts") or 0) != generation or latest.get("state") in TERMINAL:
+        if float(latest.get("started_ts") or 0) == generation:
+            release_generation(d, str(latest.get("challenge") or ""), name, generation)
+        return 0
     size_after = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
-    silent = size_after - size_before < 200
-    final = "exited" if silent else "finished"
-    if st.get("state") == "round_timeout":
-        final = "exited"   # 单轮超时也算异常结束，但预算没到，让 watchdog 决定要不要重启
-    st.update({"state": final, "ended_ts": time.time(), "round": round_no,
-               "output_bytes": size_after})
-    save_status(d, st)
+    final = "exited" if timed_out or size_after - size_before < 200 else "finished"
+    save_status(d, {"state": final, "ended_ts": time.time(), "round": round_no, "output_bytes": size_after}, generation)
+    if final == "finished":
+        release_generation(d, str(latest.get("challenge") or ""), name, generation)
     return 0
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
+    stop_tree(proc.pid)
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except Exception:  # noqa: BLE001
-        try:
-            proc.terminate()
-        except Exception:  # noqa: BLE001
-            pass
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=1)
 
 
 if __name__ == "__main__":
