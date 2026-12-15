@@ -1,0 +1,180 @@
+"""S4 的文件边界：原子写、跨进程互斥、简短脱敏事件（标准库）。"""
+
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+import subprocess
+
+TERMINAL = {"killed", "timeout", "wrapped", "failed", "finished"}
+
+
+@contextmanager
+def lock(path, timeout=5):
+    """内核释放文件锁，进程崩溃后不留下需要强删的逻辑锁。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as f:
+        if not path.stat().st_size:
+            f.write(b"\0")
+            f.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("S4 文件忙，操作未执行") from None
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return default
+
+
+def write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        newline="\n",
+        dir=path.parent,
+        suffix=".tmp",
+        delete=False,
+    ) as f:
+        f.write(text)
+    try:
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    write_text(
+        path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    )
+
+
+def append_json(path, value):
+    path = Path(path)
+    with lock(path.with_suffix(path.suffix + ".mutex")):
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def redact(text):
+    text = re.sub(
+        r"(?i)(?:bearer\s+\S+|(?:sk-|ghp_|arena_pat_|github_pat_)[\w-]+)",
+        "[redacted]",
+        str(text),
+    )
+    text = re.sub(r"(?i)(?:flag|rwctf)\{[^}]*\}", "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(?:token|key|password|secret|flag)\b\s*[:=]\s*\S+", "[redacted]", text
+    )
+    return text[:200]
+
+
+def event(ws, module, worker, kind, state, summary):
+    # 不收集 exception repr / 请求正文；调用方传固定错误说明。
+    row = {
+        "ts": time.time(),
+        "act": "s4_error",
+        "module": module,
+        "worker": sha256(str(worker).encode()).hexdigest()[:10] if worker else "",
+        "kind": kind,
+        "state": state,
+        "summary": redact(summary),
+    }
+    append_json(Path(ws) / "log.jsonl", row)
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.restype = ctypes.c_void_p
+        api.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        api.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = api.OpenProcess(0x1000, False, pid)
+        if not h:
+            return ctypes.get_last_error() == 5
+        code = ctypes.c_ulong()
+        ok = api.GetExitCodeProcess(h, ctypes.byref(code))
+        api.CloseHandle(h)
+        return not ok or code.value == 259
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def stop_tree(pid: int) -> bool:
+    """Stop one process group and confirm it is gone; never report a failed stop as done."""
+    if not pid_alive(pid):
+        return True
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=3,
+            )
+        else:
+            import signal
+
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    until = time.monotonic() + 0.75
+    while time.monotonic() < until:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    if os.name != "nt":
+        try:
+            import signal
+
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            pass
+    until = time.monotonic() + 0.5
+    while time.monotonic() < until:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not pid_alive(pid)
