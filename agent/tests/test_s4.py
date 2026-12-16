@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 AGENT = HERE.parent
@@ -78,6 +79,18 @@ def main() -> int:
         check("status 未知状态可读取（不抛异常）", normalized.get("state") == "weird_state", str(normalized))
         normalized = status.normalize(normalized)
         check("status.normalize 把未知状态降级 failed", normalized.get("state") == "failed", str(normalized))
+
+        # ---------- 2b. Windows：spawn/doctor 共用的 pi -> node 改写 ----------
+        worker_mod = importlib.import_module("worker")
+        fake_cli = Path(tmp) / "cli.js"
+        fake_cli.write_text("", encoding="utf-8")
+        with mock.patch.object(worker_mod.os, "name", "nt"), \
+             mock.patch.object(worker_mod, "PI_CLI", str(fake_cli)), \
+             mock.patch.object(worker_mod.shutil, "which", return_value="/fake/node"):
+            resolved = worker_mod.resolve_agent_cmd("pi --no-approve -p")
+        check("Windows spawn 命令 pi 改写为 node cli.js",
+              "cli.js" in resolved and "fake/node" in resolved and "--no-approve" in resolved,
+              resolved)
 
         # ---------- 3. worker.py park 保留 solver flags ----------
         ws = Path(tmp) / "ws"
