@@ -503,10 +503,12 @@ def cmd_spawn(a: dict) -> int:
         write_text(d / "inbox.jsonl", "")
         model = resolve_model(tier, a.get("model"))
         runner = Path(__file__).with_name("worker_runner.py")
-        env = {**os.environ, "ARENA_WORKSPACE": str(WS), "AGENT_CMD": agent_cmd_for(model)}
+        # Windows: pi.cmd -> node <cli.js>，否则 spawn 会以“agent 启动失败”退出
+        worker_agent_cmd = resolve_agent_cmd(agent_cmd_for(model))
+        env = {**os.environ, "ARENA_WORKSPACE": str(WS), "AGENT_CMD": worker_agent_cmd}
         cmd = [sys.executable, str(runner), "--name", name, "--budget", str(budget)]
         initial = {"state": "running", "pid": 0, "challenge": uc, "started_ts": now(),
-                   "budget_s": budget, "lease_ttl": ttl, "tier": tier, "model": model, "cmd": agent_cmd_for(model),
+                   "budget_s": budget, "lease_ttl": ttl, "tier": tier, "model": model, "cmd": worker_agent_cmd,
                    "runner": str(runner), "round": 0, "last_seq": 0, "inbox_consumed": 0,
                    "rounds": [], "restarts": 0}
         kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}

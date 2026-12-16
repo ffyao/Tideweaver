@@ -218,9 +218,29 @@ def _closing_complete(ws: Path) -> bool:
     return isinstance(record, dict) and record.get("phase") == "complete"
 
 
+PI_CLI = os.path.expandvars(r"%APPDATA%\npm\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js")
+
+
+def resolve_agent_cmd(raw: str) -> str:
+    """Windows 上 pi.cmd 经 cmd.exe 会损坏非 ASCII 参数，统一改写为 node + cli.js。"""
+    if os.name != "nt" or os.environ.get("PI_NO_AUTO"):
+        return raw
+    parts = split_cmd(raw)
+    if not parts:
+        return raw
+    head = parts[0].lower()
+    if not (head.endswith("pi.cmd") or head == "pi"):
+        return raw
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node or not os.path.exists(PI_CLI):
+        return raw
+    rest = parts[1:]
+    return " ".join([f'"{node}"', f'"{PI_CLI}"'] + [f'"{r}"' if " " in r else r for r in rest])
+
+
 def _command_exists(raw: str) -> tuple[bool, str]:
     try:
-        parts = shlex.split(raw)
+        parts = split_cmd(raw)
     except ValueError:
         return False, ""
     if not parts:
@@ -295,15 +315,15 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
     if not (here / "toolbox" / "ENVIRONMENT.md").exists() and not (Path.home() / ".agents").exists():
         warnings.append("toolbox_missing")
 
-    cmd_env = os.environ.get("COMMANDER_CMD") or (
+    cmd_env = resolve_agent_cmd(os.environ.get("COMMANDER_CMD") or (
         f'pi --no-approve --no-context-files --append-system-prompt "{commander_md}" -p'
-    )
+    ))
     ok_cmd, exe = _command_exists(cmd_env)
     checks["commander_cmd"] = exe
     if not ok_cmd:
         fatal.append(f"commander_cmd_not_found:{exe}")
 
-    worker_cmd = os.environ.get("AGENT_CMD") or "pi --no-approve --no-context-files -p"
+    worker_cmd = resolve_agent_cmd(os.environ.get("AGENT_CMD") or "pi --no-approve --no-context-files -p")
     ok_worker, worker_exe = _command_exists(worker_cmd)
     checks["agent_cmd"] = worker_exe
     if not ok_worker:
@@ -389,7 +409,7 @@ def run_commander(ws: Path) -> int:
     print(f"[commander] watchdog 已启动 pid={wd.pid}")
 
     cmd_env = pf["cmd_env"]
-    cmd_base = shlex.split(cmd_env)
+    cmd_base = split_cmd(cmd_env)
     task = os.environ.get("COMMANDER_TASK", "").strip()
     first = (
         f"你是这场比赛的指挥官。工作目录 {ws}。\n"
