@@ -278,6 +278,24 @@ commander 读 `queue.json`；不存在时退回 `queue.sync.json`。
 收口顺序（固定）：**杀 worker → 补交未提交 → `solver.py finish` → 写 summary**。
 `finish` 失败**不阻塞**：记 `log.jsonl` 一条，`summary.md` 标 `finish 未确认`。
 
+### ⑥b 待补交 `pending-submissions.jsonl`（v1.2 add-only）
+
+位置：`$ARENA_WORKSPACE/pending-submissions.jsonl`，一行一条 JSON：
+
+```json
+{"ts": 1797000123, "unique_code": "01a...", "flag": "rwctf{...}", "flag_id": "f2"}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `ts` | ✓ | 写入时刻 epoch 秒 |
+| `unique_code` | ✓ | 题目标识 |
+| `flag` | ✓ | 已确认但尚未成功提交的 flag |
+| `flag_id` |  | 多 flag 题用于去重；缺省时同题多条会被 closeout 标 `missing_flag_id` 跳过 |
+
+**写者**：`solver.py pending <uc> <flag> [--flag-id ID]`（worker 显式调用；不访问网络、不需要凭据）。
+**读者**：`closeout.py`。收口时按 `flag_id` 去重，先 `start` 再 `submit`；已 `solved` 或已确认的跳过。
+
 ## ⑦ `solver.py` 只加不破
 
 | 项 | 规则 |

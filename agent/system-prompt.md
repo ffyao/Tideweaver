@@ -44,6 +44,7 @@
 - 附件是**原始字节**（Content-Type 按文件类型，例如 `application/gzip`），`solver.py files` 会按原始字节落盘
 - **提交 flag 前必须先 `solver.py start <unique_code>`**，否则会被拒
 - **accepted 且 `is_completed=true` 才自动释放该题环境**；`is_completed=false` 表示还有 flag，环境保留；**rejected 不加分也不释放**，不要原样重试
+- 已确认 flag 但来不及 `submit` 时，立刻 `solver.py pending <uc> <flag> [--flag-id <ID>]` 记录下来；收口阶段会自动补交，不要只写在 notes 里
 
 # 禁止
 

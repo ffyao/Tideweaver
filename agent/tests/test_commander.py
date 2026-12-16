@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 AGENT = HERE.parent
 WORKER = AGENT / "commander" / "worker.py"
 WATCHDOG = AGENT / "commander" / "watchdog.py"
+CLOSEOUT = AGENT / "commander" / "closeout.py"
 
 FAKE = '''import os, sys, time
 mode = os.environ.get("FAKE_MODE", "sleep")
@@ -171,6 +172,54 @@ def main() -> int:
             st = json.loads((d / "status.json").read_text(encoding="utf-8")) if (d / "status.json").exists() else {}
             if st.get("state") == "running":
                 run(WORKER, ["kill", d.name], ws, base_env)
+
+    # closeout：消费 pending-submissions.jsonl，按 start → submit → finish 顺序执行且幂等
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp2:
+        ws2 = Path(tmp2)
+        (ws2 / "state.json").write_text(json.dumps({
+            "start_ts": time.time(), "solved": [], "submitted": [], "given_up": [],
+            "parked": {}, "intel": [],
+        }), encoding="utf-8")
+        (ws2 / "pending-submissions.jsonl").write_text("\n".join([
+            json.dumps({"ts": int(time.time()), "unique_code": "uc-p", "flag": "rwctf{one}", "flag_id": "f1"}),
+            json.dumps({"ts": int(time.time()), "unique_code": "uc-p", "flag": "rwctf{two}", "flag_id": "f2"}),
+        ]) + "\n", encoding="utf-8")
+        fake_solver = ws2 / "fake_solver.py"
+        fake_solver.write_text('''import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_SOLVER_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+cmd = args[0] if args else ""
+if cmd == "start":
+    print(json.dumps({"ok": True, "status": 200, "unique_code": args[1]}))
+elif cmd == "submit":
+    fid = args[args.index("--flag-id") + 1] if "--flag-id" in args else "default"
+    print(json.dumps({"ok": True, "verdict": "accepted", "is_completed": fid == "f2", "flag_id": fid}))
+elif cmd == "finish":
+    print(json.dumps({"ok": True, "status": 200}))
+else:
+    print(json.dumps({"ok": False, "error": "unexpected"}))
+''', encoding="utf-8")
+        calls = ws2 / "solver_calls.log"
+        env2 = {**base_env, "FAKE_SOLVER_LOG": str(calls)}
+        code, out = run(CLOSEOUT, ["--workspace", str(ws2), "--solver", str(fake_solver), "--timeout", "10"],
+                        ws2, env2)
+        lines = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        check("closeout 按 start→submit→submit→finish 补交 pending",
+              code == 0 and lines == [
+                  "start uc-p",
+                  "submit uc-p rwctf{one} --flag-id f1",
+                  "submit uc-p rwctf{two} --flag-id f2",
+                  "finish",
+              ], f"code={code} lines={lines} out={str(out)[:200]}")
+        md = ws2 / "summary.md"
+        check("closeout 生成 summary.md（四段标题）",
+              md.exists() and all(h in md.read_text(encoding="utf-8")
+                                  for h in ("## 结果", "## 时间线", "## 每题", "## 遗留")), "")
+        code2, out2 = run(CLOSEOUT, ["--workspace", str(ws2), "--solver", str(fake_solver), "--timeout", "10"],
+                          ws2, env2)
+        lines2 = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        check("closeout 重复调用幂等（不重复提交）", code2 == 0 and lines2 == lines, str(lines2))
 
     print()
     if fails:

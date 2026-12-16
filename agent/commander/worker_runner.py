@@ -229,7 +229,13 @@ def main(argv: list[str]) -> int:
                         or not renew(WS, str(current.get("challenge") or ""), name)):
                     stopped = True
                     break
-                proc = subprocess.Popen(cmd + [prompt], stdout=out, stderr=err, cwd=str(WS), **kwargs)  # noqa: S603
+                child_env = {
+                    **os.environ,
+                    "ARENA_WORKER_NAME": name,
+                    "ARENA_CHALLENGE_ID": str(current.get("challenge") or ""),
+                    "ARENA_TASK_STARTED_TS": str(current.get("started_ts") or generation),
+                }
+                proc = subprocess.Popen(cmd + [prompt], stdout=out, stderr=err, cwd=str(WS), env=child_env, **kwargs)  # noqa: S603
                 rounds = list(current.get("rounds") or []) + [{"round": round_no, "started_ts": t0, "msgs": len(fresh)}]
                 current.update({"state": "running", "pid": os.getpid(), "round_pid": proc.pid, "round": round_no,
                                 "last_seq": last_seq, "round_started_ts": t0, "rounds": rounds})

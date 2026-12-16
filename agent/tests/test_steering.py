@@ -17,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 AGENT = HERE.parent
 WORKER = AGENT / "commander" / "worker.py"
+TICK = AGENT / "skills" / "arena" / "scripts" / "tick.py"
 
 FAKE = '''import os, sys, time
 prompt = sys.argv[-1] if len(sys.argv) > 1 else ""
@@ -109,6 +110,51 @@ def main() -> int:
             run(["kill", name], ws, base)
         code, out = run(["list"], ws, base)
         check("list 带档位字段", all("tier" in w for w in out.get("workers", [])), str(out)[:200])
+
+        # ---------- 4. tick/current：commander 模式按工位 status 推导 ----------
+        tick_ws = ws / "tick_ws"
+        tick_ws.mkdir()
+        now = time.time()
+        (tick_ws / "state.json").write_text(json.dumps({
+            "start_ts": now - 100, "solved": [], "submitted": [], "given_up": [], "current": None,
+        }), encoding="utf-8")
+        (tick_ws / "runs" / "w1").mkdir(parents=True)
+        (tick_ws / "runs" / "w1" / "status.json").write_text(json.dumps({
+            "state": "running", "challenge": "uc-tick", "started_ts": now - 1500, "budget_s": 1800,
+        }), encoding="utf-8")
+
+        def run_tick(args: list[str], extra: dict):
+            env = {**os.environ, "ARENA_WORKSPACE": str(tick_ws), **extra}
+            p = subprocess.run([sys.executable, str(TICK), *args], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=env, timeout=30)
+            out = p.stdout or ""
+            data = {}
+            if "--json" in args and out.strip():
+                try:
+                    data = json.loads(out.strip().splitlines()[-1])
+                except Exception:  # noqa: BLE001
+                    data = {}
+            return p.returncode, out, data
+
+        code, out, data = run_tick(["--json"], {"ARENA_WORKER_NAME": "w1"})
+        check("tick 读取 worker status → abandon",
+              code == 0 and data.get("advice") == "abandon" and data.get("current") == "uc-tick"
+              and data.get("current_source") == "worker_status"
+              and int(data.get("current_elapsed_s") or 0) >= 1200, str(data))
+
+        code, out, data = run_tick(["--json"], {
+            "ARENA_WORKER_NAME": "missing", "ARENA_CHALLENGE_ID": "uc-env",
+            "ARENA_TASK_STARTED_TS": str(now - 1500),
+        })
+        check("tick 回退 env challenge/started_ts → abandon",
+              code == 0 and data.get("advice") == "abandon" and data.get("current") == "uc-env", str(data))
+
+        st_tick = json.loads((tick_ws / "state.json").read_text(encoding="utf-8"))
+        st_tick["current"] = {"id": "uc-legacy", "started_ts": now - 1500}
+        (tick_ws / "state.json").write_text(json.dumps(st_tick), encoding="utf-8")
+        code, out, data = run_tick([], {})
+        check("tick 兼容 state.current → abandon",
+              code == 0 and ">>> ADVICE: abandon" in out and "uc-legacy" in out, out[-200:])
 
     print()
     if fails:

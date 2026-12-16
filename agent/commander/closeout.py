@@ -177,7 +177,7 @@ def _report_modules():
         )
 
 
-def run(ws, solver=None, timeout=15) -> dict:
+def run(ws, solver=None, timeout=60) -> dict:
     ws = Path(ws)
     ws.mkdir(parents=True, exist_ok=True)
     deadline = _now() + max(0.1, float(timeout))
@@ -316,7 +316,7 @@ def main(argv: list[str]) -> int:
         "--workspace", default=os.environ.get("ARENA_WORKSPACE") or "/workspace"
     )
     ap.add_argument("--solver")
-    ap.add_argument("--timeout", type=float, default=15)
+    ap.add_argument("--timeout", type=float, default=60)
     args = ap.parse_args(argv)
     print(
         json.dumps(run(args.workspace, args.solver, args.timeout), ensure_ascii=False)

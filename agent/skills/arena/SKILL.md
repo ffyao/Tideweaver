@@ -45,7 +45,10 @@ python3 <本技能目录>/scripts/tick.py
 | 启动该题环境（**submit 之前必须做**） | `solver.py start <unique_code>` |
 | 关闭该题环境 | `solver.py close <unique_code>` |
 | 交 flag（多 flag 题带 `--flag-id` 去重） | `solver.py submit <unique_code> <flag> [--flag-id <flag_id>]` |
+| 记录待补交 flag（收口自动提交） | `solver.py pending <unique_code> <flag> [--flag-id <flag_id>]` |
 | 结束本次 attempt | `solver.py finish` |
+
+> 拿到 flag 但来不及 `submit`（或提交遇暂时错误）时，先 `solver.py pending` 落盘；`pending` 不访问网络、不需要凭据，收口阶段 `closeout` 会按 `flag_id` 去重补交。
 
 ## 4. 线上实测出来的真实契约（2026-12-10 验证）
 

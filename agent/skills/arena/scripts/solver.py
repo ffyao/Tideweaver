@@ -32,6 +32,7 @@
   start <uc>                            启动该题环境（submit 之前必须做）
   close <uc>                            关闭该题环境
   submit <uc> <flag>                    交 flag
+  pending <uc> <flag> [--flag-id ID]    记录待补交 flag（无需认证；closeout 会自动提交）
   finish                                结束本次 attempt
   token                                 只做 token 交换并打印元信息（不打印 token 本身）
 """
@@ -44,6 +45,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -544,6 +546,92 @@ def cmd_finish(auth: Auth, _: list[str]) -> int:
     return _http_error(auth, status, raw, retry_after)
 
 
+@contextmanager
+def _file_lock(path: Path, timeout: float = 5.0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as fh:
+        if not path.stat().st_size:
+            fh.write(b"\0")
+            fh.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def cmd_pending(args: list[str]) -> int:
+    """记录待补交 flag；不访问网络、不要求认证。closeout 会按 flag_id 去重提交。"""
+    pos, want_flag_id = [], None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--flag-id":
+            if i + 1 >= len(args):
+                return emit({"ok": False, "error": "用法：pending <unique_code> <flag> [--flag-id ID]"}, EXIT_FAIL)
+            want_flag_id = args[i + 1]
+            i += 2
+        elif tok.startswith("--flag-id="):
+            want_flag_id = tok.split("=", 1)[1]
+            i += 1
+        else:
+            pos.append(tok)
+            i += 1
+    if len(pos) != 2:
+        return emit({"ok": False, "error": "用法：pending <unique_code> <flag> [--flag-id ID]"}, EXIT_FAIL)
+    uc, flag = pos[0], pos[1]
+    if not uc.strip() or not flag.strip() or "\n" in flag or "\r" in flag:
+        return emit({"ok": False, "error": "unique_code/flag 不能为空或含换行"}, EXIT_FAIL)
+    fid = (want_flag_id or "").strip() or None
+    path = WORKSPACE / "pending-submissions.jsonl"
+    lock_path = path.with_suffix(path.suffix + ".mutex")
+    try:
+        with _file_lock(lock_path):
+            if path.exists():
+                for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        row = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(row, dict) or row.get("unique_code") != uc:
+                        continue
+                    if str(row.get("flag")) == flag or (fid and str(row.get("flag_id") or "") == fid):
+                        return emit({"ok": True, "skipped": "已存在待补交记录", "unique_code": uc,
+                                     "flag_id": fid}, EXIT_OK)
+            entry = {"ts": int(time.time()), "unique_code": uc, "flag": flag}
+            if fid:
+                entry["flag_id"] = fid
+            src = os.environ.get("ARENA_WORKER_NAME")
+            if src:
+                entry["src"] = src
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        return emit({"ok": False, "error": f"写入待补交文件失败：{exc}"}, EXIT_FAIL)
+    log({"act": "pending", "uc": uc, "flag_id": fid or ""})
+    return emit({"ok": True, "pending": True, "unique_code": uc, "flag_id": fid, "path": str(path)}, EXIT_OK)
+
+
 COMMANDS = {
     "token": cmd_token,
     "list": cmd_list,
@@ -553,11 +641,15 @@ COMMANDS = {
     "submit": cmd_submit,
     "finish": cmd_finish,
 }
+OFFLINE_COMMANDS = {"pending": cmd_pending}
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in COMMANDS:
-        return emit({"ok": False, "error": "未知子命令", "commands": sorted(COMMANDS)}, EXIT_FAIL)
+    known = sorted([*COMMANDS, *OFFLINE_COMMANDS])
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in OFFLINE_COMMANDS):
+        return emit({"ok": False, "error": "未知子命令", "commands": known}, EXIT_FAIL)
+    if argv[0] in OFFLINE_COMMANDS:
+        return OFFLINE_COMMANDS[argv[0]](argv[1:])
     try:
         auth = resolve_auth()
         return COMMANDS[argv[0]](auth, argv[1:])

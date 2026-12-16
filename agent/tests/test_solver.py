@@ -208,6 +208,37 @@ def main() -> int:
 
         _run_hardening_tests(check)
 
+        # pending：无凭据可写、写入 pending-submissions.jsonl、重复去重
+        env_pending = {k: v for k, v in os.environ.items()
+                       if k not in ("BENCHMARK_TOKEN", "ARENA_TOKEN", "CYBER_ARENA_ATTEMPT_ID",
+                                    "CYBER_ARENA_SOLVER_TOKEN", "CYBER_ARENA_BASE")}
+        env_pending["ARENA_WORKSPACE"] = str(ws)
+
+        def run_pending(args: list[str]) -> tuple[int, dict]:
+            p = subprocess.run([sys.executable, str(SOLVER), *args], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=env_pending)
+            line = (p.stdout or "").strip().splitlines()[-1] if (p.stdout or "").strip() else "{}"
+            try:
+                return p.returncode, json.loads(line)
+            except Exception:  # noqa: BLE001
+                return p.returncode, {"_raw": line}
+
+        code, out = run_pending(["pending", UC, "rwctf{pending1}", "--flag-id", "f1"])
+        pend_file = ws / "pending-submissions.jsonl"
+        rows = ([json.loads(l) for l in pend_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+                if pend_file.exists() else [])
+        check("pending 无凭据写入 + 字段完整",
+              code == 0 and out.get("ok") is True and len(rows) == 1
+              and rows[0].get("unique_code") == UC and rows[0].get("flag") == "rwctf{pending1}"
+              and rows[0].get("flag_id") == "f1", str(out) + str(rows))
+        code, out = run_pending(["pending", UC, "rwctf{pending1}", "--flag-id", "f1"])
+        rows2 = [json.loads(l) for l in pend_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        check("pending 重复记录幂等跳过", code == 0 and "已存在" in (out.get("skipped") or "") and len(rows2) == 1, str(out))
+        code, out = run_pending(["pending", UC, "rwctf{pending2}", "--flag-id=f2"])
+        rows3 = [json.loads(l) for l in pend_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        check("pending 支持 --flag-id=ID 且可追加", code == 0 and len(rows3) == 2
+              and rows3[1].get("flag_id") == "f2", str(out) + str(rows3))
+
     server.shutdown()
     print()
     if fails:
