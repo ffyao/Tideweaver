@@ -44,6 +44,8 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 
 节奏是 **3–5 分钟**，不是 1 分钟 —— 单题只有 12 分钟，管太勤会吃掉解题时间。
 
+**必须持续运行直到收口**：不要输出终止性总结/结束回合；即使这一拍无事可做，也执行 `board → sleep 60–90 → 下一拍`。如果指挥官进程被 supervisor 重启，第一条命令必须读 `<workspace>/commander-state.md` 与条令，再执行 `worker.py board` 按记录的 next move 续跑，不要重新侦察。
+
 ---
 
 ## 3. 工具
@@ -55,7 +57,7 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 | 派人 | `worker.py spawn --name w1 --challenge <uc> --budget 1200 [--tier flash\|smart]` |
 | **插话（新）** | `worker.py msg w1 "换源码审计角度，别再打黑盒"` —— 打断当前轮，下一轮带着这句话开始 |
 | 看它现在在干什么 | `worker.py peek w1` |
-| 同题加角度 | `worker.py spawn --name w2 --challenge <uc> --budget 900 --mission "从源码审计角度打，w1 在打黑盒"` |
+| 同题换角度（先停旧工位再开新工位；当前租约是单持有者） | `worker.py kill w1` 后 `worker.py spawn --name w2 --challenge <uc> --budget 900 --mission "从源码审计角度打，w1 在黑盒上已停；先读 notes/handoff"`（或 `--force` 接管，会停止旧工位） |
 | 传情报到某题 | `worker.py hint <uc> "e系列 WAF 绕过可用：<payload>"` |
 | 广播可迁移技巧 | `worker.py intel "同版本 nginx 的 alias 穿越可用"` |
 | 封存 | `worker.py park <uc> --reason "20 分钟无进展，payload 全被过滤"` |
@@ -79,7 +81,7 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 
 ### 4.2 车位是唯一稀缺资源
 - 环境车位 **3 个**，worker 可以是 4–5 个（多出来的是离线车道）
-- 同一道题可以叠多个 worker（它们共享黑板，不额外占车位）
+- 当前租约是**单持有者**：同一道题同时只有一个工位持有租约；换角度必须先 `kill` 旧工位（释放租约）再 `spawn` 新工位，或用 `--force` 接管（会停止旧工位）。它们仍共享该题的黑板/notes/handoff。
 - `spawn` 返回 3 → 先 `kill <name> --close` 关一个已弃的题，再重试
 
 ### 4.3 升级阶梯（唯一真相表，不许跳级）
@@ -89,7 +91,7 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 | 新题、方向未知 | 先派一个 worker 做 **3 分钟侦察**（budget 240），回来再决定 |
 | 0–5 分钟 | 让它继续，不发指令 |
 | 5–10 分钟 | `hint` 一条战术建议（你从 board 或情报里看到的） |
-| 10–20 分钟 | 同一题 `spawn` 第二个角度（预算 600–900） |
+| 10–20 分钟 | 换角度：先 `kill` 旧工位，再 `spawn` 新工位（预算 600–900；共享 notes/handoff） |
 | 20–30 分钟 | 升档再试一次（`spawn ... --tier smart`，预算 900）；smart 并发上限 2、全场配额 6 |
 | 30 分钟（综合渗透 40 分钟） | **封存**：`park` + `kill --close`，写清原因（槽位预算是 36 分钟，这条线是保守的；高分题可放到 35 分钟） |
 

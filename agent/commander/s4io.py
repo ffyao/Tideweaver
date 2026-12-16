@@ -50,10 +50,35 @@ def lock(path, timeout=5):
 
 
 def read_json(path, default=None):
+    """读取 JSON；文件缺失/损坏时尝试 .bak，仍失败返回 default（不抛异常）。"""
+    path = Path(path)
+    for candidate in (path, path.with_name(path.name + ".bak")):
+        try:
+            return json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError, ValueError, TypeError):
+            continue
+    return default
+
+
+def _backup_valid_json(path: Path) -> None:
+    """只备份当前仍是合法 JSON 的文件，避免用坏文件覆盖最后的 .bak。"""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return default
+        raw = path.read_bytes()
+        json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return
+    bak = path.with_name(path.name + ".bak")
+    tmp = path.with_name(path.name + ".bak.tmp")
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, bak)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def write_text(path, text):
@@ -75,6 +100,8 @@ def write_text(path, text):
 
 
 def write_json(path, value):
+    path = Path(path)
+    _backup_valid_json(path)
     write_text(
         path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     )

@@ -37,6 +37,7 @@ from pathlib import Path
 
 from s4io import TERMINAL, lock, read_json, write_json, stop_tree
 from leases import owned, release, renew
+from status import read_status as _read_status, update_status as _update_status, write_status_locked as _write_status_locked
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -77,36 +78,26 @@ def load_json(p: Path, default):
 
 def save_status(d: Path, changes: dict, generation: float | None = None) -> dict:
     """Merge under the shared status lock; terminal/new generation always wins."""
-    with lock(d / ".status.mutex"):
-        current = load_json(d / "status.json", {})
-        if generation is not None and float(current.get("started_ts") or 0) != generation:
-            return current
-        if current.get("state") in TERMINAL:
-            return current
-        if current.get("ended_ts") and changes.get("ended_ts"):
-            changes = {**changes, "ended_ts": max(float(current["ended_ts"]), float(changes["ended_ts"]))}
-        current.update(changes)
-        write_json(d / "status.json", current)
-        return current
+    return _update_status(d, changes, generation)
 
 
 def finish_round(d: Path, generation: float, ended: float, code: int | None) -> dict:
     """Record child exit even if watchdog has already made the run terminal."""
     with lock(d / ".status.mutex"):
-        current = load_json(d / "status.json", {})
+        current = _read_status(d)
         if float(current.get("started_ts") or 0) != generation:
             return current
         rounds = list(current.get("rounds") or [])
         if rounds:
             rounds[-1].update({"ended_ts": ended, "exit_code": code})
         current.update({"rounds": rounds, "round_pid": 0})
-        write_json(d / "status.json", current)
+        _write_status_locked(d, current, terminal_override=True)
         return current
 
 
 def release_generation(d: Path, uc: str, name: str, generation: float) -> None:
     with lock(d / ".status.mutex"):
-        current = load_json(d / "status.json", {})
+        current = _read_status(d)
         if float(current.get("started_ts") or 0) == generation:
             release(WS, uc, name)
 
@@ -180,7 +171,7 @@ def main(argv: list[str]) -> int:
         print("mission.md missing", file=sys.stderr)
         return 2
 
-    st = load_json(d / "status.json", {})
+    st = _read_status(d)
     # A watchdog restart must retain the first generation's absolute deadline.
     started = float(st.get("started_ts") or time.time())
     budget = float(st.get("budget_s") or budget_arg or 1200)
@@ -202,7 +193,7 @@ def main(argv: list[str]) -> int:
     size_before = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
     stopped, timed_out = False, False
     while round_no < MAX_ROUNDS and not _STOP["flag"]:
-        current = load_json(d / "status.json", {})
+        current = _read_status(d)
         uc = str(current.get("challenge") or "")
         if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
                 or not owned(WS, uc, name)):
@@ -224,7 +215,7 @@ def main(argv: list[str]) -> int:
         try:
             # No child may start after a terminal/generation/lease transition.
             with lock(d / ".status.mutex"):
-                current = load_json(d / "status.json", {})
+                current = _read_status(d)
                 if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
                         or not renew(WS, str(current.get("challenge") or ""), name)):
                     stopped = True
@@ -239,7 +230,7 @@ def main(argv: list[str]) -> int:
                 rounds = list(current.get("rounds") or []) + [{"round": round_no, "started_ts": t0, "msgs": len(fresh)}]
                 current.update({"state": "running", "pid": os.getpid(), "round_pid": proc.pid, "round": round_no,
                                 "last_seq": last_seq, "round_started_ts": t0, "rounds": rounds})
-                write_json(d / "status.json", current)
+                _write_status_locked(d, current, terminal_override=False)
         except OSError:
             out.close(); err.close()
             save_status(d, {"state": "failed", "error": "agent 启动失败", "ended_ts": time.time()}, generation)
@@ -255,7 +246,7 @@ def main(argv: list[str]) -> int:
         heartbeat = time.monotonic() + min(60., max(.1, ttl / 2))
         try:
             while proc.poll() is None and not _STOP["flag"]:
-                current = load_json(d / "status.json", {})
+                current = _read_status(d)
                 if (float(current.get("started_ts") or 0) != generation or current.get("state") in TERMINAL
                         or not owned(WS, str(current.get("challenge") or ""), name)):
                     stopped = True; _kill_tree(proc); break
@@ -288,7 +279,7 @@ def main(argv: list[str]) -> int:
         if code == 0:
             break
 
-    latest = load_json(d / "status.json", st)
+    latest = _read_status(d) or st
     if float(latest.get("started_ts") or 0) != generation or latest.get("state") in TERMINAL:
         if float(latest.get("started_ts") or 0) == generation:
             release_generation(d, str(latest.get("challenge") or ""), name, generation)

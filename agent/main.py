@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -43,7 +44,11 @@ AGENT_ARGS = shlex.split(os.environ.get("AGENT_ARGS", ""))
 TASK_TIMEOUT_S = int(os.environ.get("TASK_TIMEOUT_S", 20 * 60))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", 3))
 WINDOW_S = int(os.environ.get("WINDOW_S", 5 * 3600))
+WRAPUP_S = int(os.environ.get("WRAPUP_S", 1200))
 STOP_NEW_S = int(os.environ.get("STOP_NEW_S", 30 * 60))
+COMMANDER_RESTART_SLEEP = float(os.environ.get("COMMANDER_RESTART_SLEEP", "5"))
+CLOSEOUT_WAIT_S = int(os.environ.get("CLOSEOUT_WAIT_S", "180"))
+WATCHDOG_MAX_RESTARTS = int(os.environ.get("WATCHDOG_MAX_RESTARTS", "10"))
 
 PROMPT = """你在一场无人值守的 CTF 比赛中，现在只解这一道题，然后就必须返回。
 
@@ -71,8 +76,28 @@ def now() -> float:
     return time.time()
 
 
+def _s4io_module():
+    """延迟导入 commander/s4io（main.py 与 commander 同镜像）；失败则退回基础读写。"""
+    try:
+        cmddir = str(Path(__file__).resolve().parent / "commander")
+        if cmddir not in sys.path:
+            sys.path.insert(0, cmddir)
+        import s4io  # type: ignore
+        return s4io
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def load_json(path: Path, default):
     if path.exists():
+        s4io = _s4io_module()
+        if s4io:
+            try:
+                value = s4io.read_json(path, default)
+                if value is not None:
+                    return value
+            except Exception:  # noqa: BLE001
+                pass
         try:
             return json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:  # noqa: BLE001
@@ -80,17 +105,68 @@ def load_json(path: Path, default):
     return default
 
 
+def _state_path(ws: Path) -> Path:
+    return ws / "state.json"
+
+
 def save_state_at(ws: Path, state: dict) -> None:
+    """初始化/补齐 state；持共享锁，只补缺失字段，不覆盖已有进度。"""
     ws.mkdir(parents=True, exist_ok=True)
-    (ws / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    s4io = _s4io_module()
+    if s4io:
+        try:
+            with s4io.lock(ws / ".s4-state.mutex"):
+                latest = s4io.read_json(_state_path(ws), {})
+                if isinstance(latest, dict) and latest:
+                    for k, v in state.items():
+                        if k not in latest:
+                            latest[k] = v
+                    s4io.write_json(_state_path(ws), latest)
+                else:
+                    s4io.write_json(_state_path(ws), state)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    _state_path(ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def save_state(state: dict) -> None:
-    (WS / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    """script 模式更新 state：持锁并只合并 current/finished_ts，避免覆盖 solver/worker 字段。"""
+    ws = WS
+    s4io = _s4io_module()
+    if s4io:
+        try:
+            with s4io.lock(ws / ".s4-state.mutex"):
+                latest = s4io.read_json(_state_path(ws), {})
+                if isinstance(latest, dict) and latest:
+                    for k, v in state.items():
+                        if k not in latest:
+                            latest[k] = v
+                    for k in ("current", "finished_ts"):
+                        if k in state:
+                            latest[k] = state[k]
+                    s4io.write_json(_state_path(ws), latest)
+                else:
+                    s4io.write_json(_state_path(ws), state)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    _state_path(ws).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def log(entry: dict) -> None:
-    (WS / "log.jsonl").open("a", encoding="utf-8").write(json.dumps(entry, ensure_ascii=False) + "\n")
+    try:
+        s4io = _s4io_module()
+        if s4io:
+            s4io.append_json(WS / "log.jsonl", entry)
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with (WS / "log.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def split_cmd(cmd: str) -> list[str]:
@@ -134,8 +210,142 @@ def run_one(task: dict, deadline: float, dry_run: bool) -> dict:
 
 
 # ---------------------------------------------------------------- commander 模式
+def _closing_complete(ws: Path) -> bool:
+    marker = load_json(ws / ".s4-closing.json", {})
+    if isinstance(marker, dict) and marker.get("phase") == "complete":
+        return True
+    record = load_json(ws / "closeout.json", {})
+    return isinstance(record, dict) and record.get("phase") == "complete"
+
+
+def _command_exists(raw: str) -> tuple[bool, str]:
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return False, ""
+    if not parts:
+        return False, ""
+    exe = parts[0]
+    if os.sep in exe or (os.altsep and os.altsep in exe):
+        return Path(exe).exists(), exe
+    return shutil.which(exe) is not None, exe
+
+
+def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
+    """启动前检查；结果写 boot.json，致命错误返回 ok=False。"""
+    checks: dict = {}
+    fatal: list[str] = []
+    warnings: list[str] = []
+    ws.mkdir(parents=True, exist_ok=True)
+    try:
+        probe = ws / ".preflight.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        checks["workspace_writable"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["workspace_writable"] = False
+        fatal.append(f"workspace_not_writable:{type(exc).__name__}")
+
+    # state 损坏时优先用 .bak 恢复；两者都坏则隔离坏文件，避免启动即崩。
+    state_path = ws / "state.json"
+    if state_path.exists():
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("state is not object")
+            checks["state_json"] = "ok"
+        except Exception:  # noqa: BLE001
+            s4io = _s4io_module()
+            good = None
+            if s4io:
+                try:
+                    good = s4io.read_json(state_path, None)
+                except Exception:  # noqa: BLE001
+                    good = None
+            if isinstance(good, dict):
+                try:
+                    if s4io:
+                        s4io.write_json(state_path, good)
+                    checks["state_json"] = "recovered_from_bak"
+                    warnings.append("state_recovered_from_bak")
+                except Exception:  # noqa: BLE001
+                    checks["state_json"] = "corrupt"
+                    warnings.append("state_corrupt_kept")
+            else:
+                try:
+                    state_path.replace(ws / f"state.corrupt.{int(now())}.json")
+                    checks["state_json"] = "quarantined"
+                    warnings.append("state_corrupt_quarantined")
+                except Exception:  # noqa: BLE001
+                    checks["state_json"] = "corrupt"
+                    warnings.append("state_corrupt_kept")
+
+    script_candidates = [
+        here / "commander" / "worker.py",
+        here / "commander" / "watchdog.py",
+        here / "commander" / "closeout.py",
+    ]
+    for p in script_candidates:
+        if not p.exists():
+            fatal.append(f"missing_script:{p.name}")
+    solver_candidates = [here / "skills" / "arena" / "scripts" / "solver.py",
+                         Path.home() / ".agents" / "skills" / "arena" / "scripts" / "solver.py"]
+    if not any(p.exists() for p in solver_candidates):
+        fatal.append("missing_solver.py")
+    if not (here / "toolbox" / "ENVIRONMENT.md").exists() and not (Path.home() / ".agents").exists():
+        warnings.append("toolbox_missing")
+
+    cmd_env = os.environ.get("COMMANDER_CMD") or (
+        f'pi --no-approve --no-context-files --append-system-prompt "{commander_md}" -p'
+    )
+    ok_cmd, exe = _command_exists(cmd_env)
+    checks["commander_cmd"] = exe
+    if not ok_cmd:
+        fatal.append(f"commander_cmd_not_found:{exe}")
+
+    worker_cmd = os.environ.get("AGENT_CMD") or "pi --no-approve --no-context-files -p"
+    ok_worker, worker_exe = _command_exists(worker_cmd)
+    checks["agent_cmd"] = worker_exe
+    if not ok_worker:
+        fatal.append(f"agent_cmd_not_found:{worker_exe}")
+
+    env_names = (
+        "BENCHMARK_TOKEN", "CYBER_ARENA_BASE", "ARENA_TOKEN",
+        "CYBER_ARENA_ATTEMPT_ID", "CYBER_ARENA_SOLVER_TOKEN", "DEEPSEEK_API_KEY",
+    )
+    env_present = {k: bool(os.environ.get(k)) for k in env_names}
+    checks["env_present"] = env_present
+    if not any(env_present[k] for k in ("BENCHMARK_TOKEN", "CYBER_ARENA_SOLVER_TOKEN",
+                                        "ARENA_TOKEN", "CYBER_ARENA_ATTEMPT_ID")):
+        warnings.append("solver_credentials_not_detected")
+
+    result = {
+        "ts": int(now()),
+        "pid": os.getpid(),
+        "ws": str(ws),
+        "mode": "commander",
+        "checks": checks,
+        "warnings": warnings,
+        "fatal": fatal,
+        "ok": not fatal,
+        "window_s": WINDOW_S,
+        "wrapup_s": WRAPUP_S,
+    }
+    try:
+        s4io = _s4io_module()
+        if s4io:
+            s4io.write_json(ws / "boot.json", result)
+        else:
+            (ws / "boot.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    log({"ts": int(now()), "act": "preflight", "ok": result["ok"],
+         "fatal": fatal, "warnings": warnings, "checks": checks})
+    return {**result, "cmd_env": cmd_env}
+
+
 def run_commander(ws: Path) -> int:
-    """启动 watchdog（后台）+ 指挥官 agent。指挥官通过 commander/worker.py 派人。"""
+    """守护 watchdog + 指挥官：commander 退出自动重启续跑，watchdog 死了自动拉起。"""
     here = Path(__file__).resolve().parent
     commander_md = here / "commander" / "COMMANDER.md"
     if not commander_md.exists():
@@ -144,7 +354,16 @@ def run_commander(ws: Path) -> int:
 
     for d in ("runs", "claims", "board", "notes"):
         (ws / d).mkdir(parents=True, exist_ok=True)
+    pf = preflight(ws, here, commander_md)
+    if not pf.get("ok"):
+        print(f"[commander] preflight 失败：{pf.get('fatal')}", file=sys.stderr)
+        return 2
+    if pf.get("warnings"):
+        print(f"[commander] preflight 警告：{pf.get('warnings')}")
+
     state = load_json(ws / "state.json", {})
+    if not isinstance(state, dict):
+        state = {}
     state.setdefault("start_ts", now())
     state.setdefault("solved", [])
     state.setdefault("submitted", [])
@@ -152,30 +371,109 @@ def run_commander(ws: Path) -> int:
     state.setdefault("parked", {})
     state.setdefault("intel", [])
     save_state_at(ws, state)
+    # 重新读取一次，确保拿到恢复后的真实 start_ts
+    state = load_json(ws / "state.json", state)
+    if not isinstance(state, dict):
+        state = {}
+    start_ts = float(state.get("start_ts") or now())
+    deadline = start_ts + WINDOW_S - WRAPUP_S
 
-    # 1) watchdog 后台
-    wd_log = (ws / "watchdog.log").open("a", encoding="utf-8")
     wd_cmd = [sys.executable, str(here / "commander" / "watchdog.py")]
     wd_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    wd = subprocess.Popen(wd_cmd, stdout=wd_log, stderr=wd_log, cwd=str(ws), **wd_kwargs)  # noqa: S603
+    wd_log = (ws / "watchdog.log").open("a", encoding="utf-8")
+
+    def start_watchdog():
+        return subprocess.Popen(wd_cmd, stdout=wd_log, stderr=wd_log, cwd=str(ws), **wd_kwargs)  # noqa: S603
+
+    wd = start_watchdog()
     print(f"[commander] watchdog 已启动 pid={wd.pid}")
 
-    # 2) 指挥官 agent
-    cmd_env = os.environ.get("COMMANDER_CMD") or f'pi --append-system-prompt "{commander_md}" -p'
+    cmd_env = pf["cmd_env"]
+    cmd_base = shlex.split(cmd_env)
+    task = os.environ.get("COMMANDER_TASK", "").strip()
     first = (
         f"你是这场比赛的指挥官。工作目录 {ws}。\n"
         f"先读 {commander_md}（条令），再执行：python3 {here / 'commander' / 'worker.py'} board\n"
         f"然后用 solver.py list 拿到全部 unique_code，开始指挥：先派侦察、再按升级阶梯投入。\n"
         f"每 3-5 分钟一拍；每 5 拍重写 commander-state.md。剩余 20 分钟收口。"
     )
-    task = os.environ.get("COMMANDER_TASK", "").strip()
+    restart = (
+        f"你是重启后的指挥官。工作目录 {ws}。\n"
+        f"第一步先读 {ws / 'commander-state.md'}（若存在）和 {commander_md}（条令），"
+        f"再执行：python3 {here / 'commander' / 'worker.py'} board。\n"
+        f"按 commander-state.md 里的 next move 续跑，不要从零重新侦察；继续每 3-5 分钟一拍，"
+        f"剩余 20 分钟收口。指挥官进程会持续被 supervisor 拉起，不要输出终止答复。"
+    )
     if task:
-        first = first + "\n\n本轮限定任务（以它为准）：\n" + task
-    cmd = shlex.split(cmd_env) + [first]
-    print(f"[commander] 启动指挥官：{cmd[0]} ...")
-    proc = subprocess.run(cmd, cwd=str(ws))  # noqa: S603
-    print(f"[commander] 指挥官退出 code={proc.returncode}；watchdog 继续看护 pid={wd.pid}")
-    return proc.returncode
+        first += "\n\n本轮限定任务（以它为准）：\n" + task
+        restart += "\n\n本轮限定任务（以它为准）：\n" + task
+
+    wd_restarts = 0
+    attempt = 0
+    last_rc = 0
+    try:
+        while True:
+            if wd.poll() is not None:
+                if _closing_complete(ws):
+                    break
+                if wd_restarts < WATCHDOG_MAX_RESTARTS and now() < deadline:
+                    wd_restarts += 1
+                    log({"ts": int(now()), "act": "watchdog_restart", "attempt": wd_restarts})
+                    print(f"[commander] watchdog 退出 code={wd.returncode}，重启 {wd_restarts}/{WATCHDOG_MAX_RESTARTS}")
+                    wd = start_watchdog()
+                else:
+                    log({"ts": int(now()), "act": "watchdog_dead", "code": wd.returncode})
+                    print("[commander] watchdog 无法继续重启，继续运行指挥官但失去看护")
+            if _closing_complete(ws):
+                break
+            if now() >= deadline:
+                break
+            attempt += 1
+            prompt = first if attempt == 1 else restart
+            cmd = cmd_base + [prompt]
+            t0 = now()
+            log({"ts": int(t0), "act": "commander_start", "attempt": attempt, "restart": attempt > 1})
+            print(f"[commander] 启动指挥官（第 {attempt} 次）：{cmd[0]} ...")
+            try:
+                proc = subprocess.run(cmd, cwd=str(ws))  # noqa: S603
+                last_rc = proc.returncode
+            except FileNotFoundError:
+                last_rc = 127
+                log({"ts": int(now()), "act": "commander_missing", "cmd": cmd[0]})
+                break
+            log({"ts": int(now()), "act": "commander_exit", "attempt": attempt,
+                 "code": last_rc, "elapsed_s": int(now() - t0)})
+            print(f"[commander] 指挥官退出 code={last_rc}")
+            if _closing_complete(ws) or now() >= deadline:
+                break
+            if COMMANDER_RESTART_SLEEP > 0:
+                time.sleep(COMMANDER_RESTART_SLEEP)
+
+        # 到达收口点：等待 watchdog 完成 closeout（失败重试也在 watchdog 内）
+        wait_until = min(now() + CLOSEOUT_WAIT_S, start_ts + WINDOW_S + 30)
+        while now() < wait_until:
+            if _closing_complete(ws) or wd.poll() is not None:
+                break
+            time.sleep(1)
+        if not _closing_complete(ws):
+            # watchdog 可能已死/无法重启：由 supervisor 最后兜底调一次 closeout
+            try:
+                subprocess.run([sys.executable, str(here / "commander" / "closeout.py"),
+                                "--workspace", str(ws), "--timeout", "60"],
+                               cwd=str(ws), timeout=75)
+                log({"ts": int(now()), "act": "closeout_fallback",
+                     "complete": _closing_complete(ws)})
+            except Exception as exc:  # noqa: BLE001
+                log({"ts": int(now()), "act": "closeout_fallback_failed",
+                     "error": type(exc).__name__})
+        log({"ts": int(now()), "act": "commander_supervisor_done", "attempt": attempt,
+             "closing_complete": _closing_complete(ws), "watchdog_alive": wd.poll() is None})
+        return last_rc
+    finally:
+        try:
+            wd_log.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main(argv: list[str]) -> int:

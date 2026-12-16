@@ -257,22 +257,71 @@ def log(entry: dict) -> None:
 
 
 def load_state() -> dict:
-    p = WORKSPACE / "state.json"
-    if p.exists():
+    for p in (WORKSPACE / "state.json", WORKSPACE / "state.json.bak"):
+        if not p.exists():
+            continue
         try:
-            return json.loads(p.read_text(encoding="utf-8-sig"))
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
         except Exception:  # noqa: BLE001
-            pass
+            continue
     return {}
+
+
+def _write_state_unlocked(st: dict) -> None:
+    WORKSPACE.mkdir(parents=True, exist_ok=True)
+    target = WORKSPACE / "state.json"
+    try:
+        if target.exists():
+            raw = target.read_bytes()
+            json.loads(raw.decode("utf-8-sig"))
+            bak = WORKSPACE / "state.json.bak"
+            btmp = WORKSPACE / f".state.bak.{os.getpid()}.tmp"
+            btmp.write_bytes(raw)
+            os.replace(btmp, bak)
+    except Exception:  # noqa: BLE001
+        pass
+    tmp = WORKSPACE / f".state.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def save_state(st: dict) -> None:
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
-        target = WORKSPACE / "state.json"
-        tmp = WORKSPACE / f".state.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        with _file_lock(WORKSPACE / ".s4-state.mutex"):
+            _write_state_unlocked(st)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _merge_accepted_state(uc: str, flag_id: str, completed: bool) -> None:
+    """在共享 state 锁下重新读取并只合并 solver-owned 字段，避免覆盖 worker 写入。"""
+    try:
+        WORKSPACE.mkdir(parents=True, exist_ok=True)
+        with _file_lock(WORKSPACE / ".s4-state.mutex"):
+            latest = load_state()
+            if not isinstance(latest, dict):
+                latest = {}
+            flags_map = latest.setdefault("flags", {})
+            if not isinstance(flags_map, dict):
+                flags_map = {}
+                latest["flags"] = flags_map
+            uc_flags = flags_map.setdefault(uc, [])
+            if not isinstance(uc_flags, list):
+                uc_flags = []
+                flags_map[uc] = uc_flags
+            if flag_id not in uc_flags:
+                uc_flags.append(flag_id)
+            if completed:
+                latest.setdefault("solved", [])
+                latest.setdefault("submitted", [])
+                for bucket in ("solved", "submitted"):
+                    if uc not in latest[bucket]:
+                        latest[bucket].append(uc)
+                latest["current"] = None
+            _write_state_unlocked(latest)
     except Exception:  # noqa: BLE001
         pass
 
@@ -508,22 +557,7 @@ def cmd_submit(auth: Auth, args: list[str]) -> int:
             completed = not (isinstance(total_flags, int) and total_flags > 1
                              and isinstance(correct_flags, int) and correct_flags < total_flags)
 
-        flags_map = st.setdefault("flags", {})
-        if not isinstance(flags_map, dict):
-            flags_map = {}
-            st["flags"] = flags_map
-        uc_flags = flags_map.setdefault(uc, [])
-        if flag_id not in uc_flags:
-            uc_flags.append(flag_id)
-
-        if completed:
-            st.setdefault("solved", [])
-            st.setdefault("submitted", [])
-            for bucket in ("solved", "submitted"):
-                if uc not in st[bucket]:
-                    st[bucket].append(uc)
-            st["current"] = None
-        save_state(st)
+        _merge_accepted_state(uc, flag_id, bool(completed))
         log({"act": "submit", "uc": uc, "verdict": "accepted", "flag_id": flag_id,
              "completed": bool(completed), "awarded": data.get("awarded")})
         note = "该题环境已被平台自动释放" if completed else f"已记录 flag ({flag_id})，该题尚有未完成 flag"
