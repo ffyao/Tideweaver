@@ -49,6 +49,8 @@ STOP_NEW_S = int(os.environ.get("STOP_NEW_S", 30 * 60))
 COMMANDER_RESTART_SLEEP = float(os.environ.get("COMMANDER_RESTART_SLEEP", "5"))
 CLOSEOUT_WAIT_S = int(os.environ.get("CLOSEOUT_WAIT_S", "180"))
 WATCHDOG_MAX_RESTARTS = int(os.environ.get("WATCHDOG_MAX_RESTARTS", "10"))
+FLASH_MODEL = os.environ.get("TIER_FLASH_MODEL") or "deepseek-flash"
+COMMANDER_MODEL = os.environ.get("COMMANDER_MODEL") or FLASH_MODEL
 
 PROMPT = """你在一场无人值守的 CTF 比赛中，现在只解这一道题，然后就必须返回。
 
@@ -296,7 +298,8 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
         warnings.append("toolbox_missing")
 
     cmd_env = os.environ.get("COMMANDER_CMD") or (
-        f'pi --no-approve --no-context-files --append-system-prompt "{commander_md}" -p'
+        f'pi --no-approve --no-context-files --model "{COMMANDER_MODEL}" '
+        f'--append-system-prompt "{commander_md}" -p'
     )
     ok_cmd, exe = _command_exists(cmd_env)
     checks["commander_cmd"] = exe

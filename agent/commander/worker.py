@@ -123,21 +123,17 @@ def fact(uc: str, text: str, kind: str = "fact", src: str = "commander", **extra
 
 
 
-# ---------------------------------------------------------------- 档位（模型经济学）
-# sapper 的核心优势：聪明脑子少而贵、便宜脑子多而贱。这里把它落成两档 + 配额账。
-TIERS = {
-    "smart": os.environ.get("TIER_SMART_MODEL", "deepseek-v4-pro"),
-    "flash": os.environ.get("TIER_FLASH_MODEL", "deepseek-flash"),
-}
-SMART_MAX_CONCURRENT = int(os.environ.get("SMART_MAX_CONCURRENT", "2"))
-SMART_MAX_SPAWNS = int(os.environ.get("SMART_MAX_SPAWNS", "6"))
+# ---------------------------------------------------------------- 模型（flash-only 分支）
+# 本分支所有角色/工位统一跑 flash 模型，不区分普通与 smart 档；--tier 仅保留兼容，
+# 传入 smart 也映射到 flash。
+FLASH_MODEL = os.environ.get("TIER_FLASH_MODEL") or "deepseek-flash"
+TIERS = {"flash": FLASH_MODEL}
+REQUESTED_TIERS = ("flash", "smart")
 
 
 def resolve_model(tier: str, explicit: str | None) -> str | None:
-    """显式 --model 优先；否则按档位映射。flash 档允许返回空（= agent 默认模型）。"""
-    if explicit:
-        return str(explicit)
-    return TIERS.get(tier) or None
+    """本分支只跑 FLASH_MODEL；--model 不再覆盖模型。"""
+    return FLASH_MODEL
 
 
 IDENTITY_CARD = Path(os.environ.get("IDENTITY_CARD")
@@ -159,20 +155,13 @@ def agent_cmd_for(model: str | None) -> str:
 
 
 def tier_ledger(st: dict) -> dict:
-    t = (st.get("tiers") or {}).get("smart") or {}
-    return {"smart_spawned": int(t.get("spawned") or 0)}
+    # 兼容旧 board 字段：flash-only 分支不再计 smart 账。
+    return {"smart_spawned": 0}
 
 
 def bump_tier_ledger(tier: str) -> None:
-    """只统计 smart：flash 是消耗品，不需要账。"""
-    if tier != "smart":
-        return
-    st = load_state()
-    tiers = st.setdefault("tiers", {})
-    smart = tiers.setdefault("smart", {"spawned": 0, "first_ts": int(now())})
-    smart["spawned"] = int(smart.get("spawned") or 0) + 1
-    smart["last_ts"] = int(now())
-    save_state(st)
+    """flash-only：不记 smart 档位账。"""
+    return None
 
 
 def inbox_pending(name: str) -> int:
@@ -466,13 +455,11 @@ def cmd_spawn(a: dict) -> int:
         return emit({"ok": False, "error": "工位仍在运行，先停止再复用"}, CONFLICT)
     if len(live) >= MAX_WORKERS:
         return emit({"ok": False, "error": "worker 数已达上限", "live": live}, CONFLICT)
-    tier = str(a.get("tier") or ("smart" if a.get("model") else "flash")).lower()
-    if tier not in TIERS:
-        return emit({"ok": False, "error": "未知档位", "tiers": sorted(TIERS)}, CONFIG)
-    smart_live = sum(load_status(n).get("tier") == "smart" for n in live)
-    if tier == "smart" and not a.get("force"):
-        if smart_live >= SMART_MAX_CONCURRENT or tier_ledger(st)["smart_spawned"] >= SMART_MAX_SPAWNS:
-            return emit({"ok": False, "error": "smart 档并发或配额已满"}, CONFLICT)
+    requested_tier = str(a.get("tier") or "flash").lower()
+    if requested_tier not in REQUESTED_TIERS:
+        return emit({"ok": False, "error": "未知档位（flash-only 分支仅接受 flash/smart 兼容值）",
+                     "tiers": list(REQUESTED_TIERS)}, CONFIG)
+    tier = "flash"  # flash-only：smart 也等同 flash
     mission = build_mission(a, uc)
     queue = read_queue()
     task = next((item for item in queue if item.get("id") == uc), {})
@@ -501,7 +488,7 @@ def cmd_spawn(a: dict) -> int:
             append_json(RUNS / "history.jsonl", {"name": name, **history})
         write_text(d / "mission.md", mission)
         write_text(d / "inbox.jsonl", "")
-        model = resolve_model(tier, a.get("model"))
+        model = resolve_model(tier, a.get("model")) or FLASH_MODEL
         runner = Path(__file__).with_name("worker_runner.py")
         env = {**os.environ, "ARENA_WORKSPACE": str(WS), "AGENT_CMD": agent_cmd_for(model)}
         cmd = [sys.executable, str(runner), "--name", name, "--budget", str(budget)]
@@ -648,10 +635,12 @@ def cmd_board(a: dict) -> int:
              "audit_done": bool(audit), "audit_ts": audit.get("ts"),
              "halftime_due": (left <= window / 2) and not audit,
              "intel": st.get("intel") or [], "workers": rows, "claims": claims,
-             "tiers": {"smart_live": sum(1 for w in rows if w.get("tier") == "smart" and w["state"] == "running"),
-                       "smart_cap": SMART_MAX_CONCURRENT,
-                       "smart_spawned": tier_ledger(st)["smart_spawned"],
-                       "smart_max_spawns": SMART_MAX_SPAWNS},
+             "tiers": {"mode": "flash-only",
+                       "flash_model": FLASH_MODEL,
+                       "smart_live": 0,
+                       "smart_cap": 0,
+                       "smart_spawned": 0,
+                       "smart_max_spawns": 0},
              "families": families()}
     try:
         import metrics
@@ -689,9 +678,7 @@ def cmd_board(a: dict) -> int:
         lines.append("全局：" + " | ".join(redact(x) for x in board["global_facts"][-3:]))
     if board["parked"]:
         lines.append("封存：" + ", ".join(p[:8] for p in board["parked"]))
-    tinfo = board["tiers"]
-    lines.append(f"档位：smart {tinfo['smart_live']}/{tinfo['smart_cap']} 在跑 · "
-                 f"已用 {tinfo['smart_spawned']}/{tinfo['smart_max_spawns']}（其余 flash）")
+    lines.append(f"档位：flash-only（model={FLASH_MODEL}；不区分 smart/flash）")
     if board["intel"]:
         lines.append("情报：" + " | ".join(board["intel"][-3:]))
     fams = [f for f in board.get("families") or [] if f["total"] > 1]

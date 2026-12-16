@@ -87,18 +87,21 @@ def main() -> int:
         check("第三轮带上了第二条插话", "第二条插话" in text2.split("===ROUND===")[-1], text2[-200:])
         run(["kill", "w1"], ws, base)
 
-        # ---------- 2. 档位闸门与记账 ----------
+        # ---------- 2. flash-only 模型（不区分普通/smart 档） ----------
         code, out = run(["spawn", "--name", "s1", "--challenge", "uc-2", "--budget", "30", "--tier", "smart"], ws, base)
-        check("smart 档第一个能开", code == 0 and out.get("tier") == "smart", str(out))
-        check("smart 档解析出模型", bool(out.get("model")), str(out))
-        code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "smart"], ws, base)
-        check("smart 并发满 → exit 3", code == 3, f"code={code} {out}")
+        check("flash-only: --tier smart 兼容并落到 flash",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
+        code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "flash"], ws, base)
+        check("flash-only: 无 smart 并发限制，第二个工位可开",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
         code, out = run(["spawn", "--name", "f1", "--challenge", "uc-4", "--budget", "30"], ws, base)
-        check("flash 档不占 smart 配额", code == 0 and out.get("tier") == "flash", str(out))
+        check("flash-only: 默认也是 flash", code == 0 and out.get("tier") == "flash", str(out))
 
         code, out = run(["board", "--json"], ws, base)
         tiers = (out or {}).get("tiers") or {}
-        check("board 报 smart 在跑数与配额", tiers.get("smart_live") == 1 and tiers.get("smart_spawned") == 1, str(tiers))
+        check("board 报 flash-only 且无 smart 用量",
+              tiers.get("mode") == "flash-only" and tiers.get("smart_live") == 0
+              and tiers.get("smart_spawned") == 0 and tiers.get("flash_model") == "deepseek-flash", str(tiers))
 
         # ---------- 3. 租约冲突 ----------
         code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30"], ws, base)
@@ -106,7 +109,7 @@ def main() -> int:
         code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30", "--force"], ws, base)
         check("--force 可抢", code == 0, str(out))
 
-        for name in ("s1", "f1", "w2"):
+        for name in ("s1", "s2", "f1", "w2"):
             run(["kill", name], ws, base)
         code, out = run(["list"], ws, base)
         check("list 带档位字段", all("tier" in w for w in out.get("workers", [])), str(out)[:200])
