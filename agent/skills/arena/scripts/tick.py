@@ -53,6 +53,41 @@ def load_state(ws: Path) -> dict:
     return {}
 
 
+def resolve_current(ws: Path, st: dict, now: float) -> tuple[str | None, float, str]:
+    """当前题与耗时：commander 模式下按工位 status 推导，script 模式退回 state.current。"""
+    worker = (os.environ.get("ARENA_WORKER_NAME") or "").strip()
+    if worker:
+        cid = ""
+        started = 0.0
+        if worker not in (".", "..") and "/" not in worker and "\\" not in worker:
+            p = ws / "runs" / worker / "status.json"
+            if p.exists():
+                try:
+                    status = json.loads(p.read_text(encoding="utf-8-sig"))
+                    cid = str(status.get("challenge") or "")
+                    started = float(status.get("started_ts") or 0)
+                except Exception:  # noqa: BLE001
+                    pass
+        if not cid:
+            cid = os.environ.get("ARENA_CHALLENGE_ID") or ""
+        if started <= 0:
+            try:
+                started = float(os.environ.get("ARENA_TASK_STARTED_TS") or 0)
+            except ValueError:
+                started = 0.0
+        if cid and started > 0:
+            return cid, max(0.0, now - started), "worker_status"
+    cur = st.get("current") or {}
+    cur_id = cur.get("id")
+    cur_started = cur.get("started_ts")
+    if cur_id and cur_started:
+        try:
+            return str(cur_id), max(0.0, now - float(cur_started)), "state_current"
+        except (TypeError, ValueError):
+            pass
+    return None, 0.0, "none"
+
+
 def main(argv: list[str]) -> int:
     ws = workspace()
     st = load_state(ws)
@@ -64,9 +99,7 @@ def main(argv: list[str]) -> int:
         start = now
     left = WINDOW_S - (now - start)
 
-    cur = st.get("current") or {}
-    cur_id = cur.get("id")
-    cur_elapsed = max(0.0, now - float(cur["started_ts"])) if cur.get("started_ts") else 0.0
+    cur_id, cur_elapsed, cur_source = resolve_current(ws, st, now)
 
     solved = st.get("solved") or []
     given_up = st.get("given_up") or []
@@ -89,6 +122,7 @@ def main(argv: list[str]) -> int:
             "ws": str(ws), "now": int(now), "window_s": int(WINDOW_S),
             "left_s": int(max(left, 0)), "left_h": round(max(left, 0) / 3600, 2),
             "current": cur_id, "current_elapsed_s": int(cur_elapsed),
+            "current_source": cur_source,
             "solved": len(solved), "given_up": len(given_up), "submitted": len(submitted),
             "unsubmitted": unsubmitted, "advice": advice,
         }, ensure_ascii=False))

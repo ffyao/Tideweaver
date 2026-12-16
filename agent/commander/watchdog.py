@@ -160,7 +160,7 @@ def sweep() -> dict:
         try:
             try: from .closeout import run as closeout_run
             except ImportError: from closeout import run as closeout_run
-            closeout_run(WS, timeout=15)
+            closeout_run(WS, timeout=60)
         except Exception:
             event(WS, "watchdog", "", "closeout_failed", "wrapped", "收口失败，需重试检查")
             stats["failed"] = True

@@ -15,7 +15,7 @@
   sync                                  只更新平台基线 queue.sync.json
   triage --file approved.json           导入已确认分类 queue.json
   report                               生成 JSON/Markdown/离线 HTML
-  closeout [--timeout 15]               停工位、补交、finish、出报告
+  closeout [--timeout 60]               停工位、补交、finish、出报告
   doctor [--timeout 90]                 自检：中文能否正确到达 agent（编码探针）
   peek    <name> [--lines 12] [--json]   看这个 worker 最近在干什么（读事件流）
   board   [--json]
@@ -390,6 +390,9 @@ MISSION_TEMPLATE = """你就是执行者（worker），**本消息本身就是�
 4. 提交前必须先 {py} -X utf8 {skill}/scripts/solver.py start {uc}（离线题也一样）
 5. 交卷：{py} -X utf8 {skill}/scripts/solver.py submit {uc} <flag> [--flag-id <ID>]
    accepted 只代表该项正确；以 is_completed=true 为整题完成依据。
+   若已确认 flag 但来不及提交（或提交遇暂时错误），立刻运行：
+   {py} -X utf8 {skill}/scripts/solver.py pending {uc} <flag> [--flag-id <ID>]
+   收口阶段会自动补交；不要只写在 notes 里。
 
 纪律：
 - **第一步必须跑 tick.py，并把它的最后一整行原样写进 notes.md 第一行**（这是你服从任务书的证据）
@@ -972,7 +975,7 @@ def cmd_report(_: dict) -> int:
 
 def cmd_closeout(a: dict) -> int:
     from closeout import run
-    summary = run(WS, timeout=float(a.get("timeout", 15)))
+    summary = run(WS, timeout=float(a.get("timeout", 60)))
     return emit({"ok": True, "summary": summary})
 
 
