@@ -34,6 +34,7 @@ python3 agent/tests/test_solver.py
 python3 agent/tests/test_commander.py
 python3 agent/tests/test_steering.py
 python3 agent/tests/test_toolbox.py
+python3 agent/tests/test_s4.py
 python3 ops/contracts_check.py --workspace work/ws
 ```
 

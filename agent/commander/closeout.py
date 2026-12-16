@@ -23,6 +23,7 @@ try:  # executable script and namespace-package imports are both supported
         write_text,
         stop_tree as _kill_tree,
     )
+    from .status import read_status, write_status_locked
 except ImportError:
     from s4io import (
         TERMINAL,
@@ -33,6 +34,7 @@ except ImportError:
         write_text,
         stop_tree as _kill_tree,
     )
+    from status import read_status, write_status_locked
 
 
 def _now() -> float:
@@ -72,23 +74,29 @@ def _stop_workers(ws: Path, outcomes: dict) -> None:
     if not runs.exists():
         return
     for d in sorted(p for p in runs.iterdir() if p.is_dir()):
-        with lock(d / ".status.mutex"):
-            st = read_json(d / "status.json", {}) or {}
-            terminal = st.get("state") in TERMINAL
-            if not terminal:
-                st.update({"state": "wrapped", "ended_ts": _now()})
-                write_json(d / "status.json", st)
-            # Stop child first, so the runner gets a chance to close normally.
-            result = {
-                "round_stopped": _kill_tree(int(st.get("round_pid") or 0)),
-                "runner_stopped": _kill_tree(int(st.get("pid") or 0)),
+        try:
+            with lock(d / ".status.mutex"):
+                st = read_status(d)
+                terminal = st.get("state") in TERMINAL
+                if not terminal:
+                    st.update({"state": "wrapped", "ended_ts": _now()})
+                    write_status_locked(d, st, terminal_override=True)
+                # Stop child first, so the runner gets a chance to close normally.
+                result = {
+                    "round_stopped": _kill_tree(int(st.get("round_pid") or 0)),
+                    "runner_stopped": _kill_tree(int(st.get("pid") or 0)),
+                }
+                outcomes.setdefault("workers", {})[d.name] = result
+                if all(result.values()):
+                    _release_claims(ws, d.name, st.get("challenge"))
+                else:
+                    st.update({"state": "wrap_failed", "ended_ts": _now()})
+                    write_status_locked(d, st, terminal_override=True)
+        except Exception as exc:  # noqa: BLE001
+            outcomes.setdefault("workers", {})[d.name] = {
+                "error": type(exc).__name__, "round_stopped": False, "runner_stopped": False,
             }
-            outcomes.setdefault("workers", {})[d.name] = result
-            if all(result.values()):
-                _release_claims(ws, d.name, st.get("challenge"))
-            else:
-                st.update({"state": "wrap_failed", "ended_ts": _now()})
-                write_json(d / "status.json", st)
+            event(ws, "closeout", d.name, "stop_failed", "stopping", f"停工位异常：{type(exc).__name__}")
 
 
 def _pending(ws: Path) -> list[dict]:
@@ -96,7 +104,14 @@ def _pending(ws: Path) -> list[dict]:
     answer: list[dict] = []
     if not p.exists():
         return answer
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    try:
+        with lock(p.with_suffix(p.suffix + ".mutex")):
+            text = p.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        event(ws, "closeout", "", "pending_read_failed", "submitting",
+              f"读取待补交文件失败：{type(exc).__name__}")
+        return answer
+    for line in text.splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
@@ -283,6 +298,15 @@ def run(ws, solver=None, timeout=60) -> dict:
             if status != "ok":
                 event(ws, "closeout", "", "finish_failed", "finishing", "fixed_failure")
         record["phase"] = "reporting"
+        try:
+            with lock(ws / ".s4-state.mutex"):
+                state_latest = read_json(ws / "state.json", {})
+                if isinstance(state_latest, dict):
+                    state_latest["finished_ts"] = int(_now())
+                    write_json(ws / "state.json", state_latest)
+        except Exception as exc:  # noqa: BLE001
+            event(ws, "closeout", "", "state_finish_failed", "reporting",
+                  f"写 finished_ts 失败：{type(exc).__name__}")
         summary = _old_summary(ws)
         summary["closeout"] = {
             "phase": "complete",

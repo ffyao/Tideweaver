@@ -10,8 +10,10 @@ from pathlib import Path
 
 try:
     from .s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from .status import read_status, write_status_locked
 except ImportError:
     from s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from status import read_status, write_status_locked
 
 WS = Path(os.environ.get("ARENA_WORKSPACE") or "/workspace")
 RUNS = WS / "runs"
@@ -55,11 +57,12 @@ def _release_claims(worker: str, challenge: str | None) -> None:
 
 
 def _status(d: Path) -> dict:
-    return read_json(d / "status.json", {}) or {}
+    return read_status(d)
 
 
 def _save_status(d: Path, st: dict) -> None:
-    write_json(d / "status.json", st)
+    # 调用方持有 d/.status.mutex；统一做状态枚举与终态保护。
+    write_status_locked(d, st, terminal_override=True)
 
 
 def _wrap(st: dict, d: Path) -> int:
@@ -117,45 +120,55 @@ def sweep() -> dict:
         marker = read_json(WS / ".s4-closing.json", {}) if (WS / ".s4-closing.json").exists() else {}
         if left <= WRAPUP_S or marker:
             for d in dirs:
-                with lock(d / ".status.mutex"):
-                    stats["killed_budget"] += _wrap(_status(d), d)
+                try:
+                    with lock(d / ".status.mutex"):
+                        stats["killed_budget"] += _wrap(_status(d), d)
+                except Exception as exc:  # noqa: BLE001
+                    event(WS, "watchdog", d.name, "wrap_failed", "unknown",
+                          f"wrap 单工位异常：{type(exc).__name__}")
+                    stats["failed"] = True
             stats["wrapped"] = 1
             need_closeout = marker.get("phase") != "complete"
         if stats.get("wrapped") and not need_closeout:
             return stats
 
         for d in ([] if stats.get("wrapped") else dirs):
-            with lock(d / ".status.mutex"):
-                s = _status(d)
-                if s.get("state") not in ("running", "budget_over", "exited", "round_timeout"):
-                    continue
-                elapsed = now() - float(s.get("started_ts") or now())
-                budget = float(s.get("budget_s") or 1200)
-                pid = int(s.get("pid") or 0)
-                if pid_alive(pid):
-                    if elapsed > budget:
-                        _wrap(s, d)
+            try:
+                with lock(d / ".status.mutex"):
+                    s = _status(d)
+                    if s.get("state") not in ("running", "budget_over", "exited", "round_timeout"):
+                        continue
+                    elapsed = now() - float(s.get("started_ts") or now())
+                    budget = float(s.get("budget_s") or 1200)
+                    pid = int(s.get("pid") or 0)
+                    if pid_alive(pid):
+                        if elapsed > budget:
+                            _wrap(s, d)
+                            s.update({"state": "timeout", "ended_ts": now()})
+                            _save_status(d, s); _release_claims(d.name, s.get("challenge")); stats["killed_budget"] += 1
+                        continue
+                    if s.get("state") == "budget_over" or elapsed > budget:
                         s.update({"state": "timeout", "ended_ts": now()})
+                        # A dead runner can leave its round alive; remove it before release.
+                        kill_tree(int(s.get("round_pid") or 0))
                         _save_status(d, s); _release_claims(d.name, s.get("challenge")); stats["killed_budget"] += 1
-                    continue
-                if s.get("state") == "budget_over" or elapsed > budget:
-                    s.update({"state": "timeout", "ended_ts": now()})
-                    # A dead runner can leave its round alive; remove it before release.
-                    kill_tree(int(s.get("round_pid") or 0))
-                    _save_status(d, s); _release_claims(d.name, s.get("challenge")); stats["killed_budget"] += 1
-                    continue
-                s["state"] = "exited"
-                s.setdefault("ended_ts", now())
-                if produced_output(d) or int(s.get("restarts") or 0) >= MAX_RESTARTS or not (d / "mission.md").exists():
-                    kill_tree(int(s.get("round_pid") or 0))
-                    _save_status(d, s); stats["marked"] += 1
-                    _release_claims(d.name, s.get("challenge"))
-                    continue
-                remaining = int(max(0, budget - elapsed))
-                if _restart(d, s, remaining):
-                    stats["restarted"] += 1
-                else:
-                    stats["marked"] += 1
+                        continue
+                    s["state"] = "exited"
+                    s.setdefault("ended_ts", now())
+                    if produced_output(d) or int(s.get("restarts") or 0) >= MAX_RESTARTS or not (d / "mission.md").exists():
+                        kill_tree(int(s.get("round_pid") or 0))
+                        _save_status(d, s); stats["marked"] += 1
+                        _release_claims(d.name, s.get("challenge"))
+                        continue
+                    remaining = int(max(0, budget - elapsed))
+                    if _restart(d, s, remaining):
+                        stats["restarted"] += 1
+                    else:
+                        stats["marked"] += 1
+            except Exception as exc:  # noqa: BLE001
+                event(WS, "watchdog", d.name, "dir_sweep_failed", "unknown",
+                      f"单工位巡检异常：{type(exc).__name__}")
+                stats["failed"] = True
     if need_closeout:
         try:
             try: from .closeout import run as closeout_run
@@ -164,7 +177,16 @@ def sweep() -> dict:
         except Exception:
             event(WS, "watchdog", "", "closeout_failed", "wrapped", "收口失败，需重试检查")
             stats["failed"] = True
+            stats["closeout_failed"] = True
     return stats
+
+
+def _closing_complete() -> bool:
+    marker = read_json(WS / ".s4-closing.json", {})
+    if isinstance(marker, dict) and marker.get("phase") == "complete":
+        return True
+    record = read_json(WS / "closeout.json", {})
+    return isinstance(record, dict) and record.get("phase") == "complete"
 
 
 def main(argv: list[str]) -> int:
@@ -175,8 +197,26 @@ def main(argv: list[str]) -> int:
         except Exception:
             event(WS, "watchdog", "", "sweep_failed", "unknown", "fixed_failure")
             stats = {"failed": True}
-        if once or stats.get("wrapped"):
+        marker = read_json(WS / ".s4-closing.json", {}) or {}
+        try:
+            write_json(WS / "watchdog.json", {
+                "ts": int(now()), "pid": os.getpid(), "left_s": stats.get("left_s"),
+                "wrapped": int(stats.get("wrapped") or 0),
+                "closeout_phase": marker.get("phase") if isinstance(marker, dict) else None,
+                "failed": bool(stats.get("failed")),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+        if once:
             return 1 if stats.get("failed") else 0
+        if stats.get("wrapped"):
+            if _closing_complete():
+                return 0
+            # 收口失败：继续循环重试，直到 complete；超过窗口后仍失败才退出
+            state = read_json(STATE, {}) or {}
+            start = float(state.get("start_ts") or now())
+            if now() > start + WINDOW_S + 60:
+                return 1
         time.sleep(TICK_S)
 
 

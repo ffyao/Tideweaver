@@ -44,6 +44,7 @@ import time
 import math
 import re
 import leases
+import status
 from s4io import lock, read_json, write_json, write_text, append_json, event, redact
 from pathlib import Path
 from s4io import pid_alive, stop_tree
@@ -59,7 +60,7 @@ RUNS = WS / "runs"
 CLAIMS = WS / "claims"
 BOARD = WS / "board"
 STATE = WS / "state.json"
-AGENT_CMD = os.environ.get("AGENT_CMD") or "pi -p"
+AGENT_CMD = os.environ.get("AGENT_CMD") or "pi --no-approve --no-context-files -p"
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "5"))
 
 OK, FAIL, CONFIG, CONFLICT, TERMINAL = 0, 1, 2, 3, 4
@@ -90,16 +91,19 @@ def ensure_dirs() -> None:
 
 
 def load_state() -> dict:
-    return read_json(STATE, {"start_ts": now(), "solved": [], "given_up": [],
-                            "submitted": [], "parked": {}, "intel": []})
+    value = read_json(STATE, None)
+    if not isinstance(value, dict):
+        return {"start_ts": now(), "solved": [], "given_up": [],
+                "submitted": [], "parked": {}, "intel": []}
+    return value
 
 
 def save_state(st: dict) -> None:
     ensure_dirs()
     with lock(WS / ".s4-state.mutex"):
         latest = read_json(STATE, None)
-        if latest is None:
-            latest = st
+        if not isinstance(latest, dict):
+            latest = dict(st)
         else:
             # 不用陈旧快照覆盖 S3 的 solved/submitted/flags。
             for key in ("parked", "intel", "audit", "tiers"):
@@ -187,13 +191,11 @@ def run_dir(name: str) -> Path:
 
 
 def load_status(name: str) -> dict:
-    return read_json(run_dir(name) / "status.json", {})
+    return status.read_status(run_dir(name))
 
 
 def save_status(name: str, st: dict) -> None:
-    d = run_dir(name)
-    with lock(d / ".status.mutex"):
-        write_json(d / "status.json", st)
+    status.write_status(run_dir(name), st, terminal_override=True)
 
 
 def all_names() -> list[str]:
@@ -481,7 +483,8 @@ def cmd_spawn(a: dict) -> int:
     try:
         previous = leases.acquire(WS, uc, name, ttl, bool(a.get("force")))
     except RuntimeError:
-        return emit({"ok": False, "error": "题目已有未过期租约持有者，接管需要 --force"}, CONFLICT)
+        return emit({"ok": False, "error": "题目已有未过期租约持有者，接管需要 --force",
+                     "hint": "同题换角度请先 worker.py kill 旧工位再 spawn；--force 会停止并替换旧工位"}, CONFLICT)
     try:
         for owner in previous:
             if owner != name:
@@ -512,11 +515,11 @@ def cmd_spawn(a: dict) -> int:
         raise
     try:
         with lock(d / ".status.mutex"):
-            write_json(d / "status.json", initial)
+            status.write_status_locked(d, initial, terminal_override=True)
             with (d / "stdout.log").open("w", encoding="utf-8") as out, (d / "stderr.log").open("w", encoding="utf-8") as err:
                 proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=str(WS), env=env, **kwargs)
             initial["pid"] = proc.pid
-            write_json(d / "status.json", initial)
+            status.write_status_locked(d, initial, terminal_override=True)
     except OSError:
         initial.update(state="failed", ended_ts=now())
         save_status(name, initial)
@@ -542,7 +545,7 @@ def cmd_kill(a: dict) -> int:
         generation = st.get("started_ts")
         pids = {int(st.get(k) or 0) for k in ("pid", "round_pid")}
         st.update(state="killed", ended_ts=now())
-        write_json(d / "status.json", st)
+        status.write_status_locked(d, st, terminal_override=True)
     killed = any(pid_alive(pid) for pid in pids)
     stopped = [stop_tree(pid) for pid in pids]
     if not all(stopped):
@@ -552,7 +555,7 @@ def cmd_kill(a: dict) -> int:
         latest = load_status(name)
         if latest.get("started_ts") == generation:
             latest.update(state="killed", ended_ts=latest.get("ended_ts") or now())
-            write_json(d / "status.json", latest)
+            status.write_status_locked(d, latest, terminal_override=True)
     uc = st.get("challenge")
     if uc:
         leases.release(WS, uc, name)
@@ -650,16 +653,33 @@ def cmd_board(a: dict) -> int:
                        "smart_spawned": tier_ledger(st)["smart_spawned"],
                        "smart_max_spawns": SMART_MAX_SPAWNS},
              "families": families()}
-    import metrics
-    snap = metrics.refresh(WS)
+    try:
+        import metrics
+        snap = metrics.refresh(WS)
+    except Exception as exc:  # noqa: BLE001
+        event(WS, "worker", "", "metrics_failed", "running",
+              f"board 指标刷新失败：{type(exc).__name__}")
+        snap = {
+            "flags": {"confirmed": None, "full_challenges": 0, "partial_challenges": 0},
+            "exceptions": {"count": 0, "workers": 0},
+            "flags_per_min": None, "abandon_rate": None,
+            "tokens_per_flag": None, "duplicate_rate": None,
+            "metric_reasons": {"metrics": "refresh_failed"},
+        }
     board["metrics"] = snap
     confirmed = snap["flags"]["confirmed"]
     board["global_facts"] = read_facts("")
     if a.get("json"):
         return emit({"ok": True, **board})
+    def _metric_line(x: dict) -> str:
+        try:
+            import metrics as _m
+            return _m.format_line(x)
+        except Exception:  # noqa: BLE001
+            return "指标 refresh_failed"
     lines = [f"== board @ {time.strftime('%H:%M:%S', time.localtime(board['now']))} ==",
              f"旧账已解 {board['solved']} / 已交 {board['submitted']}（不代表整题完成） / 封存 {len(board['parked'])}",
-             f"完整题 {snap['flags']['full_challenges']} / 部分题 {snap['flags']['partial_challenges']} / 确认 Flag {confirmed if confirmed is not None else '-'}", metrics.format_line(snap),
+             f"完整题 {snap['flags']['full_challenges']} / 部分题 {snap['flags']['partial_challenges']} / 确认 Flag {confirmed if confirmed is not None else '-'}", _metric_line(snap),
              f"异常事件 {snap['exceptions']['count']} 次；涉及 {snap['exceptions']['workers']} 个工位"]
     for w in rows:
         mark = "g" if w.get("tier") == "smart" else "w"
@@ -784,10 +804,16 @@ def cmd_peek(a: dict) -> int:
 def cmd_sync(_: dict) -> int:
     """同步只写平台基线，不覆盖 S2/S4 已确认的分类队列。"""
     solver = SKILL_DIR / "scripts" / "solver.py"
-    r = subprocess.run([sys.executable, str(solver), "list"], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=120)
-    data = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    if r.returncode or not data.get("ok"):
+    try:
+        r = subprocess.run([sys.executable, str(solver), "list"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+        lines = (r.stdout or "").strip().splitlines()
+        data = json.loads(lines[-1]) if lines else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        event(WS, "worker", "", "sync_failed", "running", f"solver list 失败：{type(exc).__name__}")
+        return emit({"ok": False, "error": "solver list 调用或解析失败，原缓存保持不变",
+                     "detail": type(exc).__name__}, FAIL)
+    if r.returncode or not isinstance(data, dict) or not data.get("ok"):
         return emit({"ok": False, "error": "solver list 未成功，原缓存保持不变"}, FAIL)
     items = data.get("challenges") or []
     queue = []

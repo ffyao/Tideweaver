@@ -20,11 +20,23 @@ try:  # 控制台编码可能不是 UTF-8（Windows / 某些容器），别让�
 except Exception:  # noqa: BLE001
     pass
 
-WINDOW_S = float(os.environ.get("ARENA_WINDOW_S", 5 * 3600))
-PER_TASK_ABANDON_S = float(os.environ.get("ARENA_ABANDON_S", 20 * 60))
-STOP_NEW_S = float(os.environ.get("ARENA_STOP_NEW_S", 30 * 60))
-WRAPUP_S = float(os.environ.get("ARENA_WRAPUP_S", 20 * 60))
-FINISH_S = float(os.environ.get("ARENA_FINISH_S", 10 * 60))
+def _env_float(names: tuple[str, ...], default: float) -> float:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw not in (None, ""):
+            try:
+                return float(raw)
+            except ValueError:
+                continue
+    return default
+
+
+# 优先 ARENA_*，兼容容器统一的 WINDOW_S/WRAPUP_S/STOP_NEW_S
+WINDOW_S = _env_float(("ARENA_WINDOW_S", "WINDOW_S"), 5 * 3600)
+PER_TASK_ABANDON_S = _env_float(("ARENA_ABANDON_S",), 20 * 60)
+STOP_NEW_S = _env_float(("ARENA_STOP_NEW_S", "STOP_NEW_S"), 30 * 60)
+WRAPUP_S = _env_float(("ARENA_WRAPUP_S", "WRAPUP_S"), 20 * 60)
+FINISH_S = _env_float(("ARENA_FINISH_S",), 10 * 60)
 
 HINTS = {
     "continue": "正常推进：只做一个动作，做完把结论写回 notes.md",
@@ -44,12 +56,16 @@ def workspace() -> Path:
 
 
 def load_state(ws: Path) -> dict:
-    p = ws / "state.json"
-    if p.exists():
+    for p in (ws / "state.json", ws / "state.json.bak"):
+        if not p.exists():
+            continue
         try:
-            return json.loads(p.read_text(encoding="utf-8-sig"))
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
+            print(f"[tick] {p.name} 不是 JSON 对象，忽略", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001
-            print(f"[tick] state.json 解析失败：{exc}", file=sys.stderr)
+            print(f"[tick] {p.name} 解析失败：{exc}", file=sys.stderr)
     return {}
 
 
@@ -93,7 +109,10 @@ def main(argv: list[str]) -> int:
     st = load_state(ws)
     now = time.time()
 
-    start = float(st.get("start_ts") or now)
+    try:
+        start = float(st.get("start_ts") or now)
+    except (TypeError, ValueError):
+        start = now
     if start > now + 60:  # 时钟漂移或时间戳写错，按"现在开工"处理，避免算出负数
         print(f"[tick] 警告：start_ts 在未来 {int(start - now)}s，按现在开工处理", file=sys.stderr)
         start = now
