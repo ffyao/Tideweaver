@@ -159,6 +159,31 @@ def main() -> int:
         check("tick 兼容 state.current → abandon",
               code == 0 and ">>> ADVICE: abandon" in out and "uc-legacy" in out, out[-200:])
 
+        # ---------- 5. 单工位 token 上限 ----------
+        tok_fake = ws / "fake_token_agent.py"
+        tok_fake.write_text('''import time
+print('{"type":"message_end","message":{"role":"assistant","usage":{"totalTokens":1000}}}', flush=True)
+time.sleep(30)
+''', encoding="utf-8")
+        env_tok = {**base, "AGENT_CMD": f'"{sys.executable}" "{tok_fake}"',
+                   "MAX_WORKER_TOKENS": "100"}
+        code, out = run(["spawn", "--name", "tok1", "--challenge", "uc-tok", "--budget", "60"],
+                        ws, env_tok)
+        check("token-cap: spawn 成功", code == 0 and out.get("ok") is True, str(out))
+        st_tok = {}
+        for _ in range(30):
+            p = ws / "runs" / "tok1" / "status.json"
+            if p.exists():
+                st_tok = json.loads(p.read_text(encoding="utf-8"))
+                if st_tok.get("state") in ("exited", "finished", "failed", "timeout", "killed"):
+                    break
+            time.sleep(0.2)
+        log_text = (ws / "log.jsonl").read_text(encoding="utf-8") if (ws / "log.jsonl").exists() else ""
+        check("token-cap: 超过 MAX_WORKER_TOKENS 立即停止工位",
+              st_tok.get("error") == "token_limit" and st_tok.get("state") == "exited"
+              and "worker_token_limit" in log_text, str(st_tok))
+        run(["kill", "tok1"], ws, env_tok)
+
     print()
     if fails:
         print(f"FAILED: {len(fails)} -> {fails}")

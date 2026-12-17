@@ -221,6 +221,31 @@ else:
         lines2 = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
         check("closeout 重复调用幂等（不重复提交）", code2 == 0 and lines2 == lines, str(lines2))
 
+    # closeout：finish 返回 409（attempt 已被平台自动收口）→ 视为成功而非 finish_failed
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp3:
+        ws3 = Path(tmp3)
+        (ws3 / "state.json").write_text(json.dumps({
+            "start_ts": time.time(), "solved": [], "submitted": [], "given_up": [],
+            "parked": {}, "intel": [],
+        }), encoding="utf-8")
+        fake_solver_409 = ws3 / "fake_solver_409.py"
+        fake_solver_409.write_text('''import json, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "finish":
+    print(json.dumps({"ok": False, "status": 409, "hint": "attempt 已结束：停止一切提交"}))
+    raise SystemExit(4)
+print(json.dumps({"ok": True}))
+''', encoding="utf-8")
+        code, out = run(CLOSEOUT, ["--workspace", str(ws3), "--solver", str(fake_solver_409),
+                                   "--timeout", "10"], ws3, {})
+        summary = json.loads((ws3 / "summary.json").read_text(encoding="utf-8")) \
+            if (ws3 / "summary.json").exists() else {}
+        co = summary.get("closeout", {})
+        check("closeout finish 409 already ended → finish_confirmed",
+              code == 0 and co.get("verification") == "finish_confirmed"
+              and (co.get("outcomes", {}).get("finish", {}).get("status") == "ok"),
+              f"code={code} closeout={co}")
+
     print()
     if fails:
         print(f"FAILED: {len(fails)} -> {fails}")

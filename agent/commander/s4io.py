@@ -63,6 +63,32 @@ def read_json(path, default=None):
     return default
 
 
+def all_challenges_solved(ws, state=None) -> bool:
+    """state.solved 覆盖本轮题单全部 unique_code 时返回 True（用于提前收口）。"""
+    ws = Path(ws)
+    if state is None:
+        state = read_json(ws / "state.json", {}) or {}
+    if not isinstance(state, dict):
+        return False
+    solved = {str(x) for x in (state.get("solved") or []) if x is not None}
+    if not solved:
+        return False
+    for name in ("challenges.json", "queue.sync.json", "queue.json"):
+        data = read_json(ws / name, None)
+        if not isinstance(data, list) or not data:
+            continue
+        ids = set()
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("unique_code") or item.get("id")
+            if uid:
+                ids.add(str(uid))
+        if ids:
+            return ids <= solved
+    return False
+
+
 def _backup_valid_json(path: Path) -> None:
     """只备份当前仍是合法 JSON 的文件，避免用坏文件覆盖最后的 .bak。"""
     try:

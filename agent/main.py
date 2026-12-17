@@ -390,7 +390,7 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
 
     cmd_env = resolve_agent_cmd(os.environ.get("COMMANDER_CMD") or (
         f'pi --no-approve --no-context-files --model "{COMMANDER_MODEL}" '
-        f'--append-system-prompt "{commander_md}" -p'
+        f'--append-system-prompt "{commander_md}" --mode json -p'
     ))
     ok_cmd, exe = _command_exists(cmd_env)
     checks["commander_cmd"] = exe
@@ -436,6 +436,40 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
     log({"ts": int(now()), "act": "preflight", "ok": result["ok"],
          "fatal": fatal, "warnings": warnings, "checks": checks})
     return {**result, "cmd_env": cmd_env}
+
+
+def _all_solved(ws: Path) -> bool:
+    s4io = _s4io_module()
+    if not s4io:
+        return False
+    try:
+        return bool(s4io.all_challenges_solved(ws))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _stop_child(proc: subprocess.Popen | None) -> None:
+    """停止仍在运行的直接子进程（supervisor 在提前收口/到 deadline 时使用）。"""
+    if proc is None or proc.poll() is not None:
+        return
+    s4io = _s4io_module()
+    if s4io:
+        try:
+            s4io.stop_tree(proc.pid)
+        except Exception:  # noqa: BLE001
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def run_commander(ws: Path) -> int:
@@ -505,6 +539,8 @@ def run_commander(ws: Path) -> int:
     wd_restarts = 0
     attempt = 0
     last_rc = 0
+    cmd_log = (ws / "commander.log").open("a", encoding="utf-8")
+    cmd_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     try:
         while True:
             if wd.poll() is not None:
@@ -519,7 +555,7 @@ def run_commander(ws: Path) -> int:
                 else:
                     log({"ts": int(now()), "act": "watchdog_dead", "code": wd.returncode})
                     print("[commander] watchdog 无法继续重启，继续运行指挥官但失去看护")
-            if _closing_complete(ws):
+            if _closing_complete(ws) or _all_solved(ws):
                 break
             if now() >= deadline:
                 break
@@ -530,9 +566,25 @@ def run_commander(ws: Path) -> int:
             log({"ts": int(t0), "act": "commander_start", "attempt": attempt, "restart": attempt > 1})
             print(f"[commander] 启动指挥官（第 {attempt} 次）：{cmd[0]} ...")
             proc = None
+            stop_reason = ""
             try:
-                proc = _tracked_popen(cmd, cwd=str(ws))  # noqa: S603
-                last_rc = proc.wait()
+                proc = _tracked_popen(cmd, cwd=str(ws), stdout=cmd_log, **cmd_kwargs)  # noqa: S603
+                while proc.poll() is None:
+                    if _closing_complete(ws):
+                        stop_reason = "closing_complete"
+                        _stop_child(proc)
+                        break
+                    if _all_solved(ws):
+                        stop_reason = "all_solved"
+                        _stop_child(proc)
+                        break
+                    if now() >= deadline:
+                        stop_reason = "deadline"
+                        _stop_child(proc)
+                        break
+                    time.sleep(0.2)
+                proc_rc = proc.wait()
+                last_rc = 0 if stop_reason else proc_rc
             except FileNotFoundError:
                 last_rc = 127
                 log({"ts": int(now()), "act": "commander_missing", "cmd": cmd[0]})
@@ -540,9 +592,10 @@ def run_commander(ws: Path) -> int:
             finally:
                 _untrack(proc)
             log({"ts": int(now()), "act": "commander_exit", "attempt": attempt,
-                 "code": last_rc, "elapsed_s": int(now() - t0)})
-            print(f"[commander] 指挥官退出 code={last_rc}")
-            if _closing_complete(ws) or now() >= deadline:
+                 "code": proc_rc if stop_reason else last_rc, "elapsed_s": int(now() - t0),
+                 **({"stopped": stop_reason} if stop_reason else {})})
+            print(f"[commander] 指挥官退出 code={last_rc}" + (f"（{stop_reason}）" if stop_reason else ""))
+            if _closing_complete(ws) or _all_solved(ws) or now() >= deadline:
                 break
             if COMMANDER_RESTART_SLEEP > 0:
                 time.sleep(COMMANDER_RESTART_SLEEP)
@@ -580,6 +633,10 @@ def run_commander(ws: Path) -> int:
     finally:
         try:
             wd_log.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cmd_log.close()
         except Exception:  # noqa: BLE001
             pass
 

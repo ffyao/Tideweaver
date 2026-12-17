@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 try:  # executable script and namespace-package imports are both supported
@@ -39,6 +40,91 @@ except ImportError:
 
 def _now() -> float:
     return time.time()
+
+
+def _official_from_report(data: dict) -> dict:
+    """从产品 API 的 attempt report 提取本地报告需要的官方字段。"""
+    if not isinstance(data, dict):
+        return {}
+    attempt = data.get("attempt") if isinstance(data.get("attempt"), dict) else data
+    summary = attempt.get("summary") if isinstance(attempt.get("summary"), dict) else {}
+    ranking = attempt.get("ranking") if isinstance(attempt.get("ranking"), dict) else {}
+    verdict = attempt.get("verdict") if isinstance(attempt.get("verdict"), dict) else {}
+    ranked = bool(ranking.get("ranked"))
+    score = summary.get("weightedScore") if ranked else summary.get("estimatedWeightedScore")
+    if score is None:
+        score = summary.get("estimatedWeightedScore")
+    status = str(attempt.get("status") or "")
+    out = {
+        "finish_confirmed": bool(status in ("succeeded", "finished", "completed")
+                                 or verdict.get("correct") is True),
+        "status": status,
+    }
+    if score is not None:
+        out["score"] = score
+    rank = ranking.get("rank", attempt.get("rank"))
+    if rank is not None:
+        out["rank"] = rank
+    if summary:
+        for key in ("weightedScore", "estimatedWeightedScore", "passed", "total",
+                    "durationSeconds", "effectiveDurationSeconds", "timeToScoreSeconds"):
+            if key in summary:
+                out[key] = summary[key]
+    if verdict:
+        out["verdict"] = verdict.get("message") or ""
+    return out
+
+
+def _fetch_official(ws: Path, timeout: float = 10.0) -> dict:
+    token = os.environ.get("ARENA_TOKEN") or ""
+    aid = os.environ.get("CYBER_ARENA_ATTEMPT_ID") or ""
+    if not token or not aid:
+        return {}
+    public = (os.environ.get("CYBER_ARENA_PUBLIC") or "https://cyber-arena.chaitin.cn").rstrip("/")
+    url = f"{public}/v1/attempts/{aid}/report"
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return _official_from_report(data)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _update_report_input(ws: Path, deadline: float | None = None) -> None:
+    """补齐 metrics/report 的输入：commander token 用量 + 平台官方结果。"""
+    p = ws / "report-input.json"
+    data = read_json(p, {}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    changed = False
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    if usage.get("commander_tokens") is None:
+        try:
+            metrics_mod, _ = _report_modules()
+            tok = metrics_mod.log_tokens(ws / "commander.log")
+        except Exception:  # noqa: BLE001
+            tok = None
+        if tok is not None:
+            usage["commander_tokens"] = tok
+            data["usage"] = usage
+            changed = True
+    official = data.get("official") if isinstance(data.get("official"), dict) else {}
+    if not official:
+        try:
+            timeout = 10.0 if deadline is None else max(1.0, min(10.0, deadline - _now()))
+            fetched = _fetch_official(ws, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            fetched = {}
+        if fetched:
+            data["official"] = fetched
+            changed = True
+    if changed:
+        try:
+            write_json(p, data)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _old_summary(ws: Path) -> dict:
@@ -298,10 +384,16 @@ def run(ws, solver=None, timeout=60) -> dict:
         if not finish:
             outcomes["finish"] = {"status": "in_progress"}
             write_json(durable, record)
-            status, _ = _solver_call(solver, ["finish"], ws, deadline)
-            outcomes["finish"] = {"status": status}
+            status, reply = _solver_call(solver, ["finish"], ws, deadline)
+            if reply.get("already_ended") or (status == "failed" and reply.get("status") == 409):
+                entry = {"status": "ok", "already_ended": True}
+                status = "ok"
+            else:
+                entry = {"status": status}
+            outcomes["finish"] = entry
             if status != "ok":
                 event(ws, "closeout", "", "finish_failed", "finishing", "fixed_failure")
+        _update_report_input(ws, deadline)
         record["phase"] = "reporting"
         try:
             with lock(ws / ".s4-state.mutex"):

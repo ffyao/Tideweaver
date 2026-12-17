@@ -9,10 +9,12 @@ import time
 from pathlib import Path
 
 try:
-    from .s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from .s4io import (TERMINAL, all_challenges_solved, event, lock, read_json, write_json,
+                       pid_alive, stop_tree as kill_tree)
     from .status import read_status, write_status_locked
 except ImportError:
-    from s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from s4io import (TERMINAL, all_challenges_solved, event, lock, read_json, write_json,
+                      pid_alive, stop_tree as kill_tree)
     from status import read_status, write_status_locked
 
 WS = Path(os.environ.get("ARENA_WORKSPACE") or "/workspace")
@@ -112,13 +114,18 @@ def _restart(d: Path, st: dict, remaining: int) -> bool:
 def sweep() -> dict:
     st = read_json(STATE, {}) or {}
     left = WINDOW_S - (now() - float(st.get("start_ts") or now()))
+    early_done = all_challenges_solved(WS, st)
     stats = {"killed_budget": 0, "restarted": 0, "marked": 0, "left_s": int(left)}
+    if early_done:
+        stats["early_done"] = True
     need_closeout = False
     with lock(WS / ".s4-control.mutex"):
         dirs = sorted(p for p in RUNS.iterdir() if p.is_dir()) if RUNS.exists() else []
         # Wrap before any restart, including an empty runs directory.
         marker = read_json(WS / ".s4-closing.json", {}) if (WS / ".s4-closing.json").exists() else {}
-        if left <= WRAPUP_S or marker:
+        if left <= WRAPUP_S or marker or early_done:
+            if early_done and marker.get("phase") != "complete":
+                event(WS, "watchdog", "", "all_solved", "closing", "全部题目已解，提前收口")
             for d in dirs:
                 try:
                     with lock(d / ".status.mutex"):
