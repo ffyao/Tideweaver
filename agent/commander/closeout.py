@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded, durable S4 competition closeout."""
+"""Bounded, durable closeout."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 try:  # executable script and namespace-package imports are both supported
-    from .s4io import (
+    from .storage import (
         TERMINAL,
         event,
         lock,
@@ -25,7 +25,7 @@ try:  # executable script and namespace-package imports are both supported
     )
     from .status import read_status, write_status_locked
 except ImportError:
-    from s4io import (
+    from storage import (
         TERMINAL,
         event,
         lock,
@@ -196,7 +196,7 @@ def run(ws, solver=None, timeout=60) -> dict:
     ws = Path(ws)
     ws.mkdir(parents=True, exist_ok=True)
     deadline = _now() + max(0.1, float(timeout))
-    marker = ws / ".s4-closing.json"
+    marker = ws / ".closing.json"
     durable = ws / "closeout.json"
     if solver:
         solver = Path(solver)
@@ -214,7 +214,7 @@ def run(ws, solver=None, timeout=60) -> dict:
             solver = (
                 Path.home() / ".agents" / "skills" / "arena" / "scripts" / "solver.py"
             )
-    with lock(ws / ".s4-control.mutex"):
+    with lock(ws / ".control.mutex"):
         record = read_json(durable, {}) or {}
         if record.get("phase") == "complete" and isinstance(
             record.get("summary"), dict
@@ -299,7 +299,7 @@ def run(ws, solver=None, timeout=60) -> dict:
                 event(ws, "closeout", "", "finish_failed", "finishing", "fixed_failure")
         record["phase"] = "reporting"
         try:
-            with lock(ws / ".s4-state.mutex"):
+            with lock(ws / ".state.mutex"):
                 state_latest = read_json(ws / "state.json", {})
                 if isinstance(state_latest, dict):
                     state_latest["finished_ts"] = int(_now())

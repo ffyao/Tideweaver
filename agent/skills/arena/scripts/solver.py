@@ -290,7 +290,7 @@ def _write_state_unlocked(st: dict) -> None:
 def save_state(st: dict) -> None:
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
-        with _file_lock(WORKSPACE / ".s4-state.mutex"):
+        with _file_lock(WORKSPACE / ".state.mutex"):
             _write_state_unlocked(st)
     except Exception:  # noqa: BLE001
         pass
@@ -300,7 +300,7 @@ def _merge_accepted_state(uc: str, flag_id: str, completed: bool) -> None:
     """在共享 state 锁下重新读取并只合并 solver-owned 字段，避免覆盖 worker 写入。"""
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
-        with _file_lock(WORKSPACE / ".s4-state.mutex"):
+        with _file_lock(WORKSPACE / ".state.mutex"):
             latest = load_state()
             if not isinstance(latest, dict):
                 latest = {}

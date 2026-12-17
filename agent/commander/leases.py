@@ -8,7 +8,7 @@ import re
 import time
 import math
 
-from s4io import append_json, event, lock, write_text
+from storage import append_json, event, lock, write_text
 
 _ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 

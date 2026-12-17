@@ -1,4 +1,4 @@
-"""S4 offline reports generated from one supplied metric snapshot."""
+"""Offline reports generated from one supplied metric snapshot."""
 
 from __future__ import annotations
 from html import escape
@@ -6,9 +6,9 @@ from pathlib import Path
 import time
 
 try:
-    from s4io import read_json, write_json, write_text
+    from storage import read_json, write_json, write_text
 except ImportError:
-    from .s4io import read_json, write_json, write_text
+    from .storage import read_json, write_json, write_text
 
 
 def _show(x, s=""):
@@ -77,7 +77,7 @@ def _sections(summary, s):
         if value.get("submit") == "missing_flag_id":
             left.append(f"补交 {key}：缺少可区分的 Flag ID，未提交；需复核。")
         elif value.get("submit") != "ok":
-            left.append(f"补交 {key}：{value.get('submit', 'unknown')}；需 S3 复核。")
+            left.append(f"补交 {key}：{value.get('submit', 'unknown')}；需复核。")
     for name, value in (outcomes.get("workers") or {}).items():
         if not all(value.values()):
             left.append(f"工位 {name} 停止未确认；需复核进程。")
@@ -135,7 +135,7 @@ def _html(summary, s):
         for p in s.get("per_challenge", [])
     )
     lis = lambda xs: "".join(f"<li>{escape(str(x))}</li>" for x in xs)
-    return f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>S4 summary</title><style>body{{font:14px system-ui;margin:2rem;max-width:70rem}}h2{{border-bottom:1px solid #ccc}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccc;padding:.35rem;text-align:left}}i{{display:inline-block;background:#478;height:.65rem;margin-left:.5rem}}.bar span{{display:inline-block;width:10rem}}</style><body><h2>结果</h2><ul>{lis(a)}</ul><h2>时间线</h2><ul>{lis(b)}</ul><div class="bar">{bars}</div><h2>每题</h2><table><tr><th>题目</th><th>完成度</th><th>Flag</th><th>自然分钟</th><th>累计工位分钟</th><th>去重分钟</th></tr>{rows}</table><h2>遗留</h2><ul>{lis(d)}</ul></body>\n'
+    return f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tideweaver summary</title><style>body{{font:14px system-ui;margin:2rem;max-width:70rem}}h2{{border-bottom:1px solid #ccc}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccc;padding:.35rem;text-align:left}}i{{display:inline-block;background:#478;height:.65rem;margin-left:.5rem}}.bar span{{display:inline-block;width:10rem}}</style><body><h2>结果</h2><ul>{lis(a)}</ul><h2>时间线</h2><ul>{lis(b)}</ul><div class="bar">{bars}</div><h2>每题</h2><table><tr><th>题目</th><th>完成度</th><th>Flag</th><th>自然分钟</th><th>累计工位分钟</th><th>去重分钟</th></tr>{rows}</table><h2>遗留</h2><ul>{lis(d)}</ul></body>\n'
 
 
 def write_reports(ws, summary, snapshot):
@@ -143,7 +143,7 @@ def write_reports(ws, summary, snapshot):
     old = read_json(ws / "summary.json", {})
     result = dict(old) if isinstance(old, dict) else {}
     result.update(summary if isinstance(summary, dict) else {})
-    result["s4"] = snapshot
+    result["snapshot"] = snapshot
     md = _markdown(result, snapshot)
     write_json(ws / "summary.json", result)
     write_text(ws / "summary.md", md)

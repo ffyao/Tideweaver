@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""contracts_check.py —— 契约 v1.1 的机械校验（只读，不改任何文件）。
+"""contracts_check.py —— 契约（v1.2）的机械校验（只读，不改任何文件）。
 
 用法：
   python3 ops/contracts_check.py --workspace /path/to/ws
@@ -64,7 +64,7 @@ def check_state(ws: Path) -> None:
             bad(str(p), "tiers.smart.spawned 应为整数")
     flags = st.get("flags")
     if flags is not None and not isinstance(flags, dict):
-        bad(str(p), "flags 应为对象（v1.1 未决点 A）")
+        bad(str(p), "flags 应为对象")
 
 
 def check_facts(ws: Path) -> None:
@@ -81,7 +81,7 @@ def check_facts(ws: Path) -> None:
             bad(f"{p}:{i}", "不是合法 JSON")
             continue
         if e.get("ch") is None:
-            bad(f"{p}:{i}", "缺 ch（v1.1 允许空串，但不允许缺字段）")
+            bad(f"{p}:{i}", "缺 ch（允许空串，但不允许缺字段）")
         if e.get("kind") not in FACT_KINDS:
             bad(f"{p}:{i}", f"kind={e.get('kind')!r} 不在 {sorted(FACT_KINDS)}")
         if not e.get("src"):
@@ -104,7 +104,7 @@ def check_claims(ws: Path) -> None:
                 kv[k.strip()] = v.strip()
         for key in ("worker", "ts", "ttl"):
             if key not in kv:
-                bad(str(lock), f"缺 {key}（v1.1 租约三行）")
+                bad(str(lock), f"缺 {key}（租约三行）")
         for key in ("ts", "ttl"):
             if key in kv:
                 try:
@@ -161,7 +161,7 @@ def check_inbox_and_status(ws: Path) -> None:
                     bad(f"{inbox}:{i}", "不是合法 JSON")
                     continue
                 if not isinstance(e.get("seq"), int):
-                    bad(f"{inbox}:{i}", "缺整数 seq（v1.1）")
+                    bad(f"{inbox}:{i}", "缺整数 seq")
                 else:
                     seqs.append(e["seq"])
             if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
@@ -202,7 +202,7 @@ def main(argv: list[str]) -> int:
         for it in issues[:40]:
             print("  -", it)
         return 1
-    print("OK: 契约 v1.1 校验通过")
+    print("OK: 契约校验通过")
     return 0
 
 

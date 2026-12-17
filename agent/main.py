@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""编排层：把 25 道题排成队列，最多 3 个并发 agent，各自有硬超时，全局到点收口。
+"""编排层：把题目排成队列，按并发上限启动 agent，各自有硬超时，全局到点收口。
 
 它不是 agent，是**调度程序**：把"一次 agent 调用"当成一个函数来调。
 
@@ -76,24 +76,24 @@ def now() -> float:
     return time.time()
 
 
-def _s4io_module():
-    """延迟导入 commander/s4io（main.py 与 commander 同镜像）；失败则退回基础读写。"""
+def _storage_module():
+    """延迟导入 commander/storage（main.py 与 commander 同镜像）；失败则退回基础读写。"""
     try:
         cmddir = str(Path(__file__).resolve().parent / "commander")
         if cmddir not in sys.path:
             sys.path.insert(0, cmddir)
-        import s4io  # type: ignore
-        return s4io
+        import storage  # type: ignore
+        return storage
     except Exception:  # noqa: BLE001
         return None
 
 
 def load_json(path: Path, default):
     if path.exists():
-        s4io = _s4io_module()
-        if s4io:
+        storage = _storage_module()
+        if storage:
             try:
-                value = s4io.read_json(path, default)
+                value = storage.read_json(path, default)
                 if value is not None:
                     return value
             except Exception:  # noqa: BLE001
@@ -112,18 +112,18 @@ def _state_path(ws: Path) -> Path:
 def save_state_at(ws: Path, state: dict) -> None:
     """初始化/补齐 state；持共享锁，只补缺失字段，不覆盖已有进度。"""
     ws.mkdir(parents=True, exist_ok=True)
-    s4io = _s4io_module()
-    if s4io:
+    storage = _storage_module()
+    if storage:
         try:
-            with s4io.lock(ws / ".s4-state.mutex"):
-                latest = s4io.read_json(_state_path(ws), {})
+            with storage.lock(ws / ".state.mutex"):
+                latest = storage.read_json(_state_path(ws), {})
                 if isinstance(latest, dict) and latest:
                     for k, v in state.items():
                         if k not in latest:
                             latest[k] = v
-                    s4io.write_json(_state_path(ws), latest)
+                    storage.write_json(_state_path(ws), latest)
                 else:
-                    s4io.write_json(_state_path(ws), state)
+                    storage.write_json(_state_path(ws), state)
             return
         except Exception:  # noqa: BLE001
             pass
@@ -133,11 +133,11 @@ def save_state_at(ws: Path, state: dict) -> None:
 def save_state(state: dict) -> None:
     """script 模式更新 state：持锁并只合并 current/finished_ts，避免覆盖 solver/worker 字段。"""
     ws = WS
-    s4io = _s4io_module()
-    if s4io:
+    storage = _storage_module()
+    if storage:
         try:
-            with s4io.lock(ws / ".s4-state.mutex"):
-                latest = s4io.read_json(_state_path(ws), {})
+            with storage.lock(ws / ".state.mutex"):
+                latest = storage.read_json(_state_path(ws), {})
                 if isinstance(latest, dict) and latest:
                     for k, v in state.items():
                         if k not in latest:
@@ -145,9 +145,9 @@ def save_state(state: dict) -> None:
                     for k in ("current", "finished_ts"):
                         if k in state:
                             latest[k] = state[k]
-                    s4io.write_json(_state_path(ws), latest)
+                    storage.write_json(_state_path(ws), latest)
                 else:
-                    s4io.write_json(_state_path(ws), state)
+                    storage.write_json(_state_path(ws), state)
             return
         except Exception:  # noqa: BLE001
             pass
@@ -156,9 +156,9 @@ def save_state(state: dict) -> None:
 
 def log(entry: dict) -> None:
     try:
-        s4io = _s4io_module()
-        if s4io:
-            s4io.append_json(WS / "log.jsonl", entry)
+        storage = _storage_module()
+        if storage:
+            storage.append_json(WS / "log.jsonl", entry)
             return
     except Exception:  # noqa: BLE001
         pass
@@ -211,7 +211,7 @@ def run_one(task: dict, deadline: float, dry_run: bool) -> dict:
 
 # ---------------------------------------------------------------- commander 模式
 def _closing_complete(ws: Path) -> bool:
-    marker = load_json(ws / ".s4-closing.json", {})
+    marker = load_json(ws / ".closing.json", {})
     if isinstance(marker, dict) and marker.get("phase") == "complete":
         return True
     record = load_json(ws / "closeout.json", {})
@@ -275,17 +275,17 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
                 raise ValueError("state is not object")
             checks["state_json"] = "ok"
         except Exception:  # noqa: BLE001
-            s4io = _s4io_module()
+            storage = _storage_module()
             good = None
-            if s4io:
+            if storage:
                 try:
-                    good = s4io.read_json(state_path, None)
+                    good = storage.read_json(state_path, None)
                 except Exception:  # noqa: BLE001
                     good = None
             if isinstance(good, dict):
                 try:
-                    if s4io:
-                        s4io.write_json(state_path, good)
+                    if storage:
+                        storage.write_json(state_path, good)
                     checks["state_json"] = "recovered_from_bak"
                     warnings.append("state_recovered_from_bak")
                 except Exception:  # noqa: BLE001
@@ -352,9 +352,9 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
         "wrapup_s": WRAPUP_S,
     }
     try:
-        s4io = _s4io_module()
-        if s4io:
-            s4io.write_json(ws / "boot.json", result)
+        storage = _storage_module()
+        if storage:
+            storage.write_json(ws / "boot.json", result)
         else:
             (ws / "boot.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:  # noqa: BLE001

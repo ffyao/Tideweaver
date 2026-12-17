@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""worker.py —— 指挥官的手（sapper worker.sh 的等价物，本场比赛版）。
+"""worker.py —— 指挥官的操作接口（spawn/kill/msg/board 等）。
 
-设计取舍（与 sapper 的差异）：
-  · sapper 的 pane 是常驻 TUI，可以 send-keys 注入；我们用**一次性子进程 + 任务书**，
-    因为平台只保证容器内一次启动，且 TUI 注入在陌生 harness 上不可靠。
-  · 因此"传话"= 派一个新任务（带上一次的交接内容），不是往输入框里打字。
-  · 共享记忆仍然靠文件：board/facts.jsonl + runs/<name>/status.json。
+设计：
+  · Worker 由 worker_runner 分回合执行，每轮接收一份任务书或增量插话。
+  · 共享记忆靠文件：board/facts.jsonl + runs/<name>/status.json + notes/。
+  · 子命令全部输出一行 JSON，便于指挥官和脚本解析。
 
 子命令（全部输出一行 JSON，退出码见下）：
   spawn   --name w1 --challenge <uc> --budget 1200 [--mission TEXT|--mission-file F] [--model M]
@@ -45,9 +44,9 @@ import math
 import re
 import leases
 import status
-from s4io import lock, read_json, write_json, write_text, append_json, event, redact
+from storage import lock, read_json, write_json, write_text, append_json, event, redact
 from pathlib import Path
-from s4io import pid_alive, stop_tree
+from storage import pid_alive, stop_tree
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -100,12 +99,12 @@ def load_state() -> dict:
 
 def save_state(st: dict) -> None:
     ensure_dirs()
-    with lock(WS / ".s4-state.mutex"):
+    with lock(WS / ".state.mutex"):
         latest = read_json(STATE, None)
         if not isinstance(latest, dict):
             latest = dict(st)
         else:
-            # 不用陈旧快照覆盖 S3 的 solved/submitted/flags。
+            # 不用陈旧快照覆盖 solver 的 solved/submitted/flags。
             for key in ("parked", "intel", "audit", "tiers"):
                 if key in st:
                     latest[key] = st[key]
@@ -124,7 +123,7 @@ def fact(uc: str, text: str, kind: str = "fact", src: str = "commander", **extra
 
 
 # ---------------------------------------------------------------- 档位（模型经济学）
-# sapper 的核心优势：聪明脑子少而贵、便宜脑子多而贱。这里把它落成两档 + 配额账。
+# 模型档位：smart 用于需要更强推理的场景，flash 用于常规批量执行。
 TIERS = {
     "smart": os.environ.get("TIER_SMART_MODEL", "deepseek-v4-pro"),
     "flash": os.environ.get("TIER_FLASH_MODEL", "deepseek-flash"),
@@ -453,7 +452,7 @@ def cmd_spawn(a: dict) -> int:
         return emit({"ok": False, "error": "budget 必须为正数"}, CONFIG)
     st = load_state()
     start = min(now(), float(st.get("start_ts") or now()))
-    if ((WS / ".s4-closing.json").exists() or (WS / "closeout.json").exists()
+    if ((WS / ".closing.json").exists() or (WS / "closeout.json").exists()
             or now() - start >= float(os.environ.get("WINDOW_S", 18000)) - float(os.environ.get("WRAPUP_S", 1200))):
         return emit({"ok": False, "error": "已进入收口阶段，停止开新工位"}, TERMINAL)
     adm = admission()
@@ -786,7 +785,7 @@ def render_events(path: Path, limit: int = 12) -> list[str]:
 
 
 def cmd_peek(a: dict) -> int:
-    """像 sapper 的 peek：看这个 worker 最近在干什么（不需要等它退出）。"""
+    """查看这个 worker 最近的事件流，不需要等它退出。"""
     name = a.get("_pos")
     if not safe_id(name):
         return emit({"ok": False, "error": "用法：peek <name> [--lines 12]"}, CONFIG)
@@ -804,7 +803,7 @@ def cmd_peek(a: dict) -> int:
 
 
 def cmd_sync(_: dict) -> int:
-    """同步只写平台基线，不覆盖 S2/S4 已确认的分类队列。"""
+    """同步平台基线，不覆盖已有分类队列。"""
     solver = SKILL_DIR / "scripts" / "solver.py"
     try:
         r = subprocess.run([sys.executable, str(solver), "list"], capture_output=True, text=True,
@@ -832,7 +831,7 @@ def cmd_sync(_: dict) -> int:
 
 
 def cmd_triage(a: dict) -> int:
-    """导入 S2/S1 确认的分类清单；不自行发明分类和优先级。"""
+    """导入已确认的分类清单；不自行发明分类和优先级。"""
     path = a.get("file")
     if not path:
         return emit({"ok": False, "error": "triage --file <已确认的分类.json>"}, CONFIG)
@@ -848,7 +847,7 @@ def cmd_triage(a: dict) -> int:
         if uc not in baseline or uc in seen or not item.get("name"):
             raise ValueError("分类编号缺失、重复或尚无同步基线")
         if item.get("category") not in {"web", "pwn", "crypto", "rev", "misc", "mixed"}:
-            raise ValueError("分类不在 v1.1 枚举中")
+            raise ValueError("分类不在允许枚举中")
         if type(item.get("needs_env")) is not bool:
             raise ValueError("needs_env 必须为布尔值")
         source_env = baseline[uc].get("data_plane")
@@ -1018,7 +1017,7 @@ def main(argv: list[str]) -> int:
         return emit({"ok": False, "error": "未知子命令", "commands": sorted(COMMANDS)}, CONFIG)
     try:
         if cmd in {"spawn", "kill", "msg", "sync", "triage", "park", "unpark", "intel", "audit", "hint", "report"}:
-            with lock(WS / ".s4-control.mutex"):
+            with lock(WS / ".control.mutex"):
                 return COMMANDS[cmd](opts)
         return COMMANDS[cmd](opts)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded S4 worker watchdog; it never makes scheduling decisions."""
+"""Bounded worker watchdog; it never makes scheduling decisions."""
 from __future__ import annotations
 
 import os
@@ -9,10 +9,10 @@ import time
 from pathlib import Path
 
 try:
-    from .s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from .storage import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
     from .status import read_status, write_status_locked
 except ImportError:
-    from s4io import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
+    from storage import TERMINAL, event, lock, read_json, write_json, pid_alive, stop_tree as kill_tree
     from status import read_status, write_status_locked
 
 WS = Path(os.environ.get("ARENA_WORKSPACE") or "/workspace")
@@ -114,10 +114,10 @@ def sweep() -> dict:
     left = WINDOW_S - (now() - float(st.get("start_ts") or now()))
     stats = {"killed_budget": 0, "restarted": 0, "marked": 0, "left_s": int(left)}
     need_closeout = False
-    with lock(WS / ".s4-control.mutex"):
+    with lock(WS / ".control.mutex"):
         dirs = sorted(p for p in RUNS.iterdir() if p.is_dir()) if RUNS.exists() else []
         # Wrap before any restart, including an empty runs directory.
-        marker = read_json(WS / ".s4-closing.json", {}) if (WS / ".s4-closing.json").exists() else {}
+        marker = read_json(WS / ".closing.json", {}) if (WS / ".closing.json").exists() else {}
         if left <= WRAPUP_S or marker:
             for d in dirs:
                 try:
@@ -182,7 +182,7 @@ def sweep() -> dict:
 
 
 def _closing_complete() -> bool:
-    marker = read_json(WS / ".s4-closing.json", {})
+    marker = read_json(WS / ".closing.json", {})
     if isinstance(marker, dict) and marker.get("phase") == "complete":
         return True
     record = read_json(WS / "closeout.json", {})
@@ -197,7 +197,7 @@ def main(argv: list[str]) -> int:
         except Exception:
             event(WS, "watchdog", "", "sweep_failed", "unknown", "fixed_failure")
             stats = {"failed": True}
-        marker = read_json(WS / ".s4-closing.json", {}) or {}
+        marker = read_json(WS / ".closing.json", {}) or {}
         try:
             write_json(WS / "watchdog.json", {
                 "ts": int(now()), "pid": os.getpid(), "left_s": stats.get("left_s"),

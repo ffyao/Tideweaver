@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 try:
-    from .s4io import TERMINAL, lock, read_json, write_json
+    from .storage import TERMINAL, lock, read_json, write_json
 except ImportError:
-    from s4io import TERMINAL, lock, read_json, write_json
+    from storage import TERMINAL, lock, read_json, write_json
 
-# 与 s4io.TERMINAL 保持兼容：exited 是“异常结束但 watchdog 可重启一次”的中间态，
+# 与 storage.TERMINAL 保持兼容：exited 是“异常结束但 watchdog 可重启一次”的中间态，
 # 不是不可逆终态；budget_over/round_timeout 同理交给 watchdog 处理。
 ACTIVE = {"running", "budget_over", "round_timeout"}
 ALL = ACTIVE | TERMINAL | {"exited", "wrap_failed"}

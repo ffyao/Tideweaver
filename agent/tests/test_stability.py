@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""S4 稳定性自测：状态机/损坏恢复/supervisor/收口/状态合并。
+"""稳定性自测：状态机/损坏恢复/supervisor/收口/状态合并。
 
-跑法： python3 agent/tests/test_s4.py
+跑法： python3 agent/tests/test_stability.py
 """
 from __future__ import annotations
 
@@ -48,24 +48,24 @@ def main() -> int:
     # 直接导入 commander 模块做单元测试
     if str(COMMANDER) not in sys.path:
         sys.path.insert(0, str(COMMANDER))
-    s4io = importlib.import_module("s4io")
+    storage = importlib.import_module("storage")
     status = importlib.import_module("status")
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        # ---------- 1. s4io 损坏 JSON 回退 .bak ----------
+        # ---------- 1. storage 损坏 JSON 回退 .bak ----------
         p = Path(tmp) / "state.json"
-        s4io.write_json(p, {"v": 1})
-        s4io.write_json(p, {"v": 2})
+        storage.write_json(p, {"v": 1})
+        storage.write_json(p, {"v": 2})
         p.write_text("{broken", encoding="utf-8")
-        check("s4io.read_json 损坏时回退 .bak", s4io.read_json(p, None) == {"v": 1}, repr(s4io.read_json(p, None)))
+        check("storage.read_json 损坏时回退 .bak", storage.read_json(p, None) == {"v": 1}, repr(storage.read_json(p, None)))
         p.write_text("{broken", encoding="utf-8")
         p.with_name(p.name + ".bak").unlink(missing_ok=True)
-        check("s4io.read_json 无 bak 损坏时返回 default", s4io.read_json(p, "fallback") == "fallback", "")
+        check("storage.read_json 无 bak 损坏时返回 default", storage.read_json(p, "fallback") == "fallback", "")
 
         # ---------- 2. status 状态机 ----------
         d = Path(tmp) / "run1"
         d.mkdir()
-        s4io.write_json(d / "status.json", {"state": "running", "started_ts": 100.0, "last_seq": 0})
+        storage.write_json(d / "status.json", {"state": "running", "started_ts": 100.0, "last_seq": 0})
         out = status.update_status(d, {"heartbeat_ts": 123}, generation=100.0)
         check("status.update_status 合并心跳", out.get("heartbeat_ts") == 123, str(out))
         out = status.update_status(d, {"state": "killed", "ended_ts": 200}, generation=100.0)
@@ -74,7 +74,7 @@ def main() -> int:
         check("status.update_status 终态不可被覆盖", out.get("state") == "killed", str(out))
         d2 = Path(tmp) / "run2"
         d2.mkdir()
-        s4io.write_json(d2 / "status.json", {"state": "weird_state", "started_ts": 1})
+        storage.write_json(d2 / "status.json", {"state": "weird_state", "started_ts": 1})
         normalized = status.read_status(d2)
         check("status 未知状态可读取（不抛异常）", normalized.get("state") == "weird_state", str(normalized))
         normalized = status.normalize(normalized)
@@ -159,8 +159,8 @@ def main() -> int:
         env_w.pop("CYBER_ARENA_BASE", None)
         proc = subprocess.run([sys.executable, str(WATCHDOG)], capture_output=True, text=True,
                               env=env_w, timeout=25)
-        marker = json.loads((wrap_ws / ".s4-closing.json").read_text(encoding="utf-8")) \
-            if (wrap_ws / ".s4-closing.json").exists() else {}
+        marker = json.loads((wrap_ws / ".closing.json").read_text(encoding="utf-8")) \
+            if (wrap_ws / ".closing.json").exists() else {}
         check("watchdog 到点自动 wrap + closeout complete",
               proc.returncode == 0 and marker.get("phase") == "complete"
               and (wrap_ws / "summary.md").exists() and (wrap_ws / "closeout.json").exists(),
@@ -183,8 +183,8 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             p_retry.kill(); p_retry.communicate()
             retry_rc = -1
-        retry_marker = json.loads((retry_ws / ".s4-closing.json").read_text(encoding="utf-8")) \
-            if (retry_ws / ".s4-closing.json").exists() else {}
+        retry_marker = json.loads((retry_ws / ".closing.json").read_text(encoding="utf-8")) \
+            if (retry_ws / ".closing.json").exists() else {}
         check("watchdog closeout 失败后继续重试并完成",
               still_alive and retry_rc == 0 and retry_marker.get("phase") == "complete"
               and (retry_ws / "summary.md").exists(),
@@ -211,8 +211,8 @@ with open(sys.argv[1], "a", encoding="utf-8") as fh:
                               capture_output=True, text=True, env=env_s, timeout=25)
         calls = len(invocations.read_text(encoding="utf-8").splitlines()) if invocations.exists() else 0
         boot = json.loads((sup_ws / "boot.json").read_text(encoding="utf-8")) if (sup_ws / "boot.json").exists() else {}
-        marker = json.loads((sup_ws / ".s4-closing.json").read_text(encoding="utf-8")) \
-            if (sup_ws / ".s4-closing.json").exists() else {}
+        marker = json.loads((sup_ws / ".closing.json").read_text(encoding="utf-8")) \
+            if (sup_ws / ".closing.json").exists() else {}
         check("main supervisor 重启 commander 并完成收口",
               calls >= 2 and boot.get("ok") is True and marker.get("phase") == "complete"
               and proc.returncode == 0,

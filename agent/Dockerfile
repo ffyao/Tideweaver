@@ -1,17 +1,13 @@
-# 镜像模板 —— 契约说明用，不是唯一做法。
+# Tideweaver 运行镜像。
 #
-# 与平台 UI 的对应关系（见 docs/image-deploy.md）：
-#   Command 填 /opt/agent/entrypoint.sh   → 替换 ENTRYPOINT，接管入口
-#   Args 留空                             → 替换 CMD，我们用不到
-#   环境变量映射                          → 把平台模型供应商字段接到 DEEPSEEK_API_KEY 等
+# 部署方式见 docs/DEPLOYMENT.md：
+#   - 容器入口为 /opt/agent/entrypoint.sh
+#   - 环境变量通过平台或运行时注入（DEEPSEEK_API_KEY、ARENA_WORKSPACE 等）
 #
-# 2026-12-12 构建实测修掉的三处硬伤（都在 classic builder 下踩到）：
-#   1. Node：pi@1.6.1 声明 engines.node >= 22.19.0，bookworm 自带 18.20.4 →
-#      `pi` 启动即崩（node:module 没有 enableCompileCache）。这里装官方 Node 22 LTS。
-#   2. pip：bookworm-slim 不带 pip3，原来 `pip3 ... 2>/dev/null || true` 静默失败 →
-#      pwntools/pycryptodome/z3 全没装上。现在显式装 pip 并断言能 import。
-#   3. guest-abi.json：原来用 heredoc（RUN cat <<'JSON'）在 classic builder 下写出 0 字节
-#      → 平台会当 legacy guest。改成 printf + 写入后自检。
+# 构建注意事项：
+#   1. pi@1.6.1 要求 Node >= 22.19（node:module.enableCompileCache），镜像内安装官方 Node 22 LTS。
+#   2. bookworm-slim 不自带 pip3，这里显式安装并断言所需 Python 库可导入。
+#   3. guest-abi.json 使用 printf 写入并立即自检，避免空文件被当成 legacy guest。
 
 FROM debian:bookworm-slim
 
@@ -56,7 +52,7 @@ RUN pip3 install --no-cache-dir --break-system-packages --retries 5 --timeout 60
       pwntools==4.15.1 pycryptodome==4.7.0 z3-solver==5.5.0.0 requests==2.34.2 'capstone<6'
 RUN python3 -c "import pwn, Crypto, z3, requests; print('py libs ok')"
 
-# 对齐比赛骨架版本（不要 latest）
+# 锁定 pi 版本（不要用 latest）
 RUN npm i -g @earendil-works/pi-coding-agent@1.6.1 \
     && npm i -g @chaitin-ai/agent-compose-runtime \
     && npm cache clean --force \
@@ -98,7 +94,7 @@ RUN pip3 freeze > /opt/agent/toolbox/versions.txt \
 # 技能必须落在 $HOME/.agents/skills/<name>/SKILL.md（平台 --skill <name> 按此解析）
 COPY skills/                  /root/.agents/skills/
 
-# ③ guest ABI 自声明：缺了会被当 legacy guest（用 printf，避免 heredoc 在 classic builder 下落空）
+# ③ guest ABI 自声明：缺了会被当作 legacy guest（用 printf 写入，避免 heredoc 生成空文件）
 RUN mkdir -p /etc/agent-compose \
     && printf '%s\n' '{"guestAbi":1,"providers":{"pi":{"version":"1.6.1","features":["skills","mcp","codemode"]}}}' \
          > /etc/agent-compose/guest-abi.json \
@@ -108,5 +104,5 @@ RUN chmod +x /opt/agent/entrypoint.sh
 
 WORKDIR /workspace
 
-# 平台 Command 填同一个路径；这里也设默认，两条路都能起
+# 默认入口；托管平台可将 Command 设为同一路径
 ENTRYPOINT ["/opt/agent/entrypoint.sh"]

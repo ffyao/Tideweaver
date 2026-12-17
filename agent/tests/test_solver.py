@@ -249,7 +249,7 @@ def main() -> int:
 
 
 def _run_hardening_tests(check) -> None:
-    """S3 加固断言（仅追加，不改动上面已有 15 条）：401 重换、429 退避、close/附件/多 flag 幂等。"""
+    """加固断言：401 重换、429 退避、close/附件/多 flag 幂等。"""
     uc_multi = "01a21649-9938-7e17-a7c6-026f13301099"
     state_box = {
         "valid_token": "solver-tok-v1",

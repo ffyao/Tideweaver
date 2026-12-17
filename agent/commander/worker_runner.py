@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""worker_runner.py —— 工位运行器：把"一次性 pi 进程"改造成**可分回合对话**的工位。
-
-背景：平台不给我们 tmux，`pi -p` 又只能一次性喂一段 prompt。于是 sapper 的
-`msg`（往 pane 输入框打字）在本地没有等价物。这个运行器补上这一环：
+"""worker_runner.py —— 工位运行器：把多次 agent 调用组织成可分回合的工位。
 
     worker.py spawn → worker_runner.py（本文件，常驻）
-                         └─ round 1: pi -p "<任务书>"          ← 正常开工
-                         └─ round 2: pi -p "<插话 + 任务书摘要>"  ← 指挥官 msg 之后
+                         └─ round 1: agent "<任务书>"          ← 正常开工
+                         └─ round 2: agent "<插话 + 任务书>"    ← 收到 msg 之后
                          └─ ...
 
 规则：
   · 每轮开始前读 runs/<name>/inbox.jsonl，把**还没消费**的插话拼进 prompt（最新最后）
-  · 轮次之间不重建上下文以外的状态：所有记忆仍在文件里（notes/board/state）
+  · 轮次之间不重建模型上下文：所有记忆保存在文件里（notes/board/state）
   · 收件箱空了就结束（正常收工）；还有就再开一轮，最多 MAX_ROUNDS 轮
-  · `worker.py msg --interrupt` 会给正在跑的 pi 发 SIGINT，让它提前结束本轮，
-    从而在秒级把新指令送进去（这就是"中途插话"）
+  · `worker.py msg --interrupt` 给正在跑的 agent 子进程发 SIGINT，让它提前结束本轮，
+    下一条指令在下一轮生效
 
 环境变量：
   AGENT_CMD       worker 的 agent 启动命令（默认 pi -p）
@@ -35,7 +32,7 @@ import sys
 import time
 from pathlib import Path
 
-from s4io import TERMINAL, lock, read_json, write_json, stop_tree
+from storage import TERMINAL, lock, read_json, write_json, stop_tree
 from leases import owned, release, renew
 from status import read_status as _read_status, update_status as _update_status, write_status_locked as _write_status_locked
 

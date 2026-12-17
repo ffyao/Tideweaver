@@ -1,4 +1,4 @@
-"""Read-only S4 evidence calculation; only ``refresh`` writes metrics.json."""
+"""Read-only evidence calculation; only ``refresh`` writes metrics.json."""
 
 from __future__ import annotations
 from hashlib import sha256
@@ -9,9 +9,9 @@ import time
 from typing import Any
 
 try:
-    from s4io import read_json, redact, write_json
+    from storage import read_json, redact, write_json
 except ImportError:
-    from .s4io import read_json, redact, write_json
+    from .storage import read_json, redact, write_json
 METRIC_KEYS = (
     "flags_per_min",
     "abandon_rate",
@@ -165,7 +165,7 @@ def _flags(state, detail):
 def _exceptions(events):
     groups = {}
     for x in events:
-        if x.get("act") != "s4_error":
+        if x.get("act") != "storage_error":
             continue
         worker = str(x.get("worker") or "")
         worker = sha256(worker.encode()).hexdigest()[:10] if worker else ""
@@ -230,7 +230,7 @@ def snapshot(ws: str | Path, now: float | None = None) -> dict:
     solved = {str(x) for x in state.get("solved", []) if x is not None}
     given = {str(x) for x in state.get("given_up", []) if x is not None}
     events = _lines(ws / "log.jsonl")
-    # S3 records completion separately from an individual accepted flag.
+    # Completion is recorded separately from individual accepted flags.
     receipts = {}
     for row in events:
         if (row.get("act") == "submit" and row.get("verdict") == "accepted"

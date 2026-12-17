@@ -1,4 +1,4 @@
-"""S4 的文件边界：原子写、跨进程互斥、简短脱敏事件（标准库）。"""
+"""工作区文件存储边界：原子写、跨进程互斥、简短脱敏事件（标准库）。"""
 
 from contextlib import contextmanager
 from hashlib import sha256
@@ -37,7 +37,7 @@ def lock(path, timeout=5):
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("S4 文件忙，操作未执行") from None
+                    raise TimeoutError("文件锁超时，操作未执行") from None
                 time.sleep(0.02)
         try:
             yield
@@ -131,7 +131,7 @@ def event(ws, module, worker, kind, state, summary):
     # 不收集 exception repr / 请求正文；调用方传固定错误说明。
     row = {
         "ts": time.time(),
-        "act": "s4_error",
+        "act": "storage_error",
         "module": module,
         "worker": sha256(str(worker).encode()).hexdigest()[:10] if worker else "",
         "kind": kind,
