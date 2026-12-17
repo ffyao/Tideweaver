@@ -65,7 +65,7 @@ Watchdog 不做调度决策，只执行确定性看护：
 | `kill` | 停止 worker、释放租约，可选关闭对应环境 |
 | `msg` | 向 worker 的 `inbox.jsonl` 追加插话；默认给当前轮 agent 发信号使其尽快结束 |
 | `peek` / `status` / `list` | 查看事件流、状态与全部工位 |
-| `board` | 汇总全局战况：工位、平台进度、档位、同族统计、收口提示等 |
+| `board` | 汇总全局战况：工位、平台进度、模型、同族统计、收口提示等 |
 | `hint` / `intel` / `park` / `unpark` / `audit` | 写入黑板、情报、封存与半场审计 |
 | `sync` / `triage` | 同步平台题目基线、导入分类队列 |
 | `doctor` | 用中文探针验证启动命令与编码链路 |
@@ -88,7 +88,7 @@ Watchdog 不做调度决策，只执行确定性看护：
 
 | 文件 | 写者 | 用途 |
 |---|---|---|
-| `state.json` | main / worker / solver / watchdog / closeout | 全局进度：`start_ts`、`current`、`solved`、`submitted`、`given_up`、`parked`、`intel`、`audit`、`tiers`、`flags`、`finished_ts` |
+| `state.json` | main / worker / solver / watchdog / closeout | 全局进度：`start_ts`、`current`、`solved`、`submitted`、`given_up`、`parked`、`intel`、`audit`、`flags`、`finished_ts` |
 | `board/facts.jsonl` | worker / Commander | 只追加事实、意图、失败、交接记录（单条 ≤200 字符） |
 | `claims/<uc>.<worker>.lock` | worker / runner / leases | 工位租约：`worker` / `ts` / `ttl` |
 | `runs/<name>/mission.md` | worker.py | 该工位的任务书 |
@@ -108,7 +108,7 @@ Watchdog 不做调度决策，只执行确定性看护：
 ### 并发与损坏保护
 
 - `storage.py` 提供跨进程文件锁、原子写、临时文件替换与 `.bak` 备份；
-- **单一写者 + 锁内合并**：`solver.py` 在 accepted 后只合并 `solved/submitted/flags/current` 相关字段，不覆盖 worker 的 `parked/intel/audit/tiers`；
+- **单一写者 + 锁内合并**：`solver.py` 在 accepted 后只合并 `solved/submitted/flags/current` 相关字段，不覆盖 worker 的 `parked/intel/audit`；
 - `state.json` 与 `status.json` 损坏时读取 `.bak`；`write_json` 只在当前文件是合法 JSON 时更新 `.bak`；
 - `status.py` 统一状态枚举，并防止旧 generation/终态被新事件覆盖。
 
@@ -142,10 +142,10 @@ Watchdog 不做调度决策，只执行确定性看护：
 3. 调用 `solver.py finish`（失败不阻塞）；
 4. 写 `state.finished_ts`、`summary.*`、`metrics.json` 与 `closeout.json`。
 
-## 4. 模型与配额
+## 4. 模型与资源准入
 
-- Worker 默认按 `--tier flash` 使用 `deepseek-flash`；`--tier smart` 使用 `deepseek-v4-pro`。
-- smart 工位受两个闸门限制：同时运行上限（`SMART_MAX_CONCURRENT=2`）与全场累计次数（`SMART_MAX_SPAWNS=6`）；记录在 `state.json.tiers`。
+- 所有角色与 Worker 统一使用 `deepseek-flash`（`TIER_FLASH_MODEL` 可覆盖）；`--tier smart` 仅为兼容别名，实际仍落到 flash。
+- 单个 Worker 受 `MAX_WORKER_TOKENS` 累计 token 上限约束（默认 2000 万，`0` 表示关闭）。
 - 资源准入检查内存百分比、load1 与最近日志中的 429 次数；超限时 `spawn` 返回冲突（退出码 3），可用 `--force` 绕过。
 
 ## 5. 平台通道

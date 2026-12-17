@@ -84,7 +84,7 @@ ops/                       构建脚本与契约校验
 
 - `agent/tests/test_solver.py` — solver/arena 协议、401/429、多 flag、pending、附件与幂等提交
 - `agent/tests/test_commander.py` — worker 生命周期、租约、看护与资源准入
-- `agent/tests/test_steering.py` — 插话收件箱 seq、模型档位、租约与 tick 行为
+- `agent/tests/test_steering.py` — 插话收件箱 seq、模型解析、租约与 tick 行为
 - `agent/tests/test_toolbox.py` — toolbox 文件与环境卡注入
 - `agent/tests/test_stability.py` — 状态机、损坏恢复、supervisor、closeout 重试与锁
 

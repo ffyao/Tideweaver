@@ -21,7 +21,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MAX_WORKERS=4
 
 # 运行期无外网：所有工具必须烧进镜像
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 构建期使用国内镜像源加速（apt / pip / npm / node / ffuf）
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' \
+      /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true \
+    && apt-get update && apt-get install -y --no-install-recommends \
       python3 curl wget ca-certificates jq \
       git file unzip xxd ripgrep tmux procps \
       gdb binutils strace ltrace patchelf \
@@ -33,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ① Node 22 LTS：直接装官方包，不再装 Debian 的 nodejs/npm（会被覆盖且白占空间）
 ARG NODE_VERSION=22.24.0
-RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
+RUN curl -fsSL "https://npmmirror.com/mirrors/node/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
       -o /tmp/node.tar.gz \
     && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 \
     && rm -f /tmp/node.tar.gz \
@@ -42,19 +45,20 @@ RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-l
 
 # ② pip（bookworm-slim 没有 pip3）
 RUN curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
-    && python3 /tmp/get-pip.py --break-system-packages --no-cache-dir \
+    && python3 /tmp/get-pip.py --break-system-packages --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
     && rm -f /tmp/get-pip.py \
     && pip3 --version
 
 # 常用 python 库（pwn/rev 高频）；按 2026-12-13 实测钉版本，避免重建漂移
 # capstone<6：bookworm 的 binwalk 依赖 5.x API；capstone 6 把 CS_ARCH_ARM64 改名，会把 binwalk 弄坏
 RUN pip3 install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
+      -i https://pypi.tuna.tsinghua.edu.cn/simple \
       pwntools==4.15.1 pycryptodome==4.7.0 z3-solver==5.5.0.0 requests==2.34.2 'capstone<6'
 RUN python3 -c "import pwn, Crypto, z3, requests; print('py libs ok')"
 
 # 锁定 pi 版本（不要用 latest）
-RUN npm i -g @earendil-works/pi-coding-agent@1.6.1 \
-    && npm i -g @chaitin-ai/agent-compose-runtime \
+RUN npm i -g @earendil-works/pi-coding-agent@1.6.1 --registry=https://registry.npmmirror.com \
+    && npm i -g @chaitin-ai/agent-compose-runtime --registry=https://registry.npmmirror.com \
     && npm cache clean --force \
     && rm -rf /root/.npm
 # 自检：pi 的入口第一行就 require('node:module').enableCompileCache（Node ≥22.1 才有）
@@ -78,7 +82,7 @@ RUN for c in gcc g++ cc make qemu-i386 qemu-x86_64 nmap sqlmap binwalk ffuf 7z s
 
 # pi 在容器里不需要 Git Bash（Linux 原生），但保留 powershell 兜底无意义，故用默认工具
 
-# 我们的东西
+# 应用文件
 COPY entrypoint.sh            /opt/agent/entrypoint.sh
 COPY main.py                  /opt/agent/main.py
 COPY commander/               /opt/agent/commander/

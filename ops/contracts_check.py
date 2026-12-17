@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""contracts_check.py —— 契约（v1.2）的机械校验（只读，不改任何文件）。
+"""contracts_check.py —— 契约（v1.3）的机械校验（只读，不改任何文件）。
 
 用法：
   python3 ops/contracts_check.py --workspace /path/to/ws
@@ -57,11 +57,15 @@ def check_state(ws: Path) -> None:
         bad(str(p), f"违反不变式 solved ⊆ submitted：{missing[:3]}")
     tiers = st.get("tiers")
     if tiers is not None:
-        smart = (tiers or {}).get("smart")
-        if not isinstance(smart, dict):
-            bad(str(p), "tiers.smart 应为对象")
-        elif not isinstance(smart.get("spawned", 0), int):
-            bad(str(p), "tiers.smart.spawned 应为整数")
+        if not isinstance(tiers, dict):
+            bad(str(p), "tiers 应为对象")
+        else:
+            # flash-only 不再写 smart 账；旧状态里存在时仍做类型校验。
+            smart = tiers.get("smart")
+            if smart is not None and not isinstance(smart, dict):
+                bad(str(p), "tiers.smart 应为对象")
+            elif isinstance(smart, dict) and not isinstance(smart.get("spawned", 0), int):
+                bad(str(p), "tiers.smart.spawned 应为整数")
     flags = st.get("flags")
     if flags is not None and not isinstance(flags, dict):
         bad(str(p), "flags 应为对象")

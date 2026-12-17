@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""编排层：把题目排成队列，按并发上限启动 agent，各自有硬超时，全局到点收口。
+"""编排层：把 25 道题排成队列，最多 3 个并发 agent，各自有硬超时，全局到点收口。
 
 它不是 agent，是**调度程序**：把"一次 agent 调用"当成一个函数来调。
 
@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -49,6 +50,8 @@ STOP_NEW_S = int(os.environ.get("STOP_NEW_S", 30 * 60))
 COMMANDER_RESTART_SLEEP = float(os.environ.get("COMMANDER_RESTART_SLEEP", "5"))
 CLOSEOUT_WAIT_S = int(os.environ.get("CLOSEOUT_WAIT_S", "180"))
 WATCHDOG_MAX_RESTARTS = int(os.environ.get("WATCHDOG_MAX_RESTARTS", "10"))
+FLASH_MODEL = os.environ.get("TIER_FLASH_MODEL") or "deepseek-flash"
+COMMANDER_MODEL = os.environ.get("COMMANDER_MODEL") or FLASH_MODEL
 
 PROMPT = """你在一场无人值守的 CTF 比赛中，现在只解这一道题，然后就必须返回。
 
@@ -74,6 +77,76 @@ unique_code：{cid}
 
 def now() -> float:
     return time.time()
+
+
+# ---------------------------------------------------------------- 孤儿进程回收
+# 容器内 main.py 常常是 PID 1：worker.py spawn 的 runner 失去父进程后会被托管给
+# PID 1，退出时如果不 wait 就会变成 zombie。zombie 会占满 MAX_WORKERS、让
+# pid_alive 误判、并在 closeout 时被误标成 wrap_failed。
+_OWNED_LOCK = threading.Lock()
+_OWNED_PIDS: set[int] = set()
+_REAPER_STARTED = False
+
+
+def _tracked_popen(cmd, **kwargs) -> subprocess.Popen:
+    with _OWNED_LOCK:
+        proc = subprocess.Popen(cmd, **kwargs)
+        _OWNED_PIDS.add(proc.pid)
+    return proc
+
+
+def _untrack(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    with _OWNED_LOCK:
+        _OWNED_PIDS.discard(proc.pid)
+
+
+def _reap_orphans() -> int:
+    """回收非受管子进程的 zombie；不碰仍在被 subprocess.wait/poll 管理的直接子进程。"""
+    if os.name == "nt" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        return 0
+    reaped = 0
+    with _OWNED_LOCK:
+        while True:
+            try:
+                info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except (ChildProcessError, OSError):
+                break
+            if info is None:
+                break
+            pid = int(info.si_pid or 0)
+            if pid <= 0 or pid in _OWNED_PIDS:
+                # 受管子进程由其 waiter 回收，等下一轮再扫
+                break
+            try:
+                got, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue
+            except OSError:
+                break
+            if got == pid:
+                reaped += 1
+            else:
+                break
+    return reaped
+
+
+def _start_orphan_reaper() -> None:
+    global _REAPER_STARTED
+    if _REAPER_STARTED or os.name == "nt" or not hasattr(os, "waitid"):
+        return
+    _REAPER_STARTED = True
+
+    def loop() -> None:
+        while True:
+            try:
+                _reap_orphans()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+
+    threading.Thread(target=loop, name="orphan-reaper", daemon=True).start()
 
 
 def _storage_module():
@@ -316,7 +389,8 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
         warnings.append("toolbox_missing")
 
     cmd_env = resolve_agent_cmd(os.environ.get("COMMANDER_CMD") or (
-        f'pi --no-approve --no-context-files --append-system-prompt "{commander_md}" -p'
+        f'pi --no-approve --no-context-files --model "{COMMANDER_MODEL}" '
+        f'--append-system-prompt "{commander_md}" --mode json -p'
     ))
     ok_cmd, exe = _command_exists(cmd_env)
     checks["commander_cmd"] = exe
@@ -364,6 +438,40 @@ def preflight(ws: Path, here: Path, commander_md: Path) -> dict:
     return {**result, "cmd_env": cmd_env}
 
 
+def _all_solved(ws: Path) -> bool:
+    storage = _storage_module()
+    if not storage:
+        return False
+    try:
+        return bool(storage.all_challenges_solved(ws))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _stop_child(proc: subprocess.Popen | None) -> None:
+    """停止仍在运行的直接子进程（supervisor 在提前收口/到 deadline 时使用）。"""
+    if proc is None or proc.poll() is not None:
+        return
+    storage = _storage_module()
+    if storage:
+        try:
+            storage.stop_tree(proc.pid)
+        except Exception:  # noqa: BLE001
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
 def run_commander(ws: Path) -> int:
     """守护 watchdog + 指挥官：commander 退出自动重启续跑，watchdog 死了自动拉起。"""
     here = Path(__file__).resolve().parent
@@ -403,7 +511,7 @@ def run_commander(ws: Path) -> int:
     wd_log = (ws / "watchdog.log").open("a", encoding="utf-8")
 
     def start_watchdog():
-        return subprocess.Popen(wd_cmd, stdout=wd_log, stderr=wd_log, cwd=str(ws), **wd_kwargs)  # noqa: S603
+        return _tracked_popen(wd_cmd, stdout=wd_log, stderr=wd_log, cwd=str(ws), **wd_kwargs)  # noqa: S603
 
     wd = start_watchdog()
     print(f"[commander] watchdog 已启动 pid={wd.pid}")
@@ -431,9 +539,12 @@ def run_commander(ws: Path) -> int:
     wd_restarts = 0
     attempt = 0
     last_rc = 0
+    cmd_log = (ws / "commander.log").open("a", encoding="utf-8")
+    cmd_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     try:
         while True:
             if wd.poll() is not None:
+                _untrack(wd)
                 if _closing_complete(ws):
                     break
                 if wd_restarts < WATCHDOG_MAX_RESTARTS and now() < deadline:
@@ -444,7 +555,7 @@ def run_commander(ws: Path) -> int:
                 else:
                     log({"ts": int(now()), "act": "watchdog_dead", "code": wd.returncode})
                     print("[commander] watchdog 无法继续重启，继续运行指挥官但失去看护")
-            if _closing_complete(ws):
+            if _closing_complete(ws) or _all_solved(ws):
                 break
             if now() >= deadline:
                 break
@@ -454,17 +565,37 @@ def run_commander(ws: Path) -> int:
             t0 = now()
             log({"ts": int(t0), "act": "commander_start", "attempt": attempt, "restart": attempt > 1})
             print(f"[commander] 启动指挥官（第 {attempt} 次）：{cmd[0]} ...")
+            proc = None
+            stop_reason = ""
             try:
-                proc = subprocess.run(cmd, cwd=str(ws))  # noqa: S603
-                last_rc = proc.returncode
+                proc = _tracked_popen(cmd, cwd=str(ws), stdout=cmd_log, **cmd_kwargs)  # noqa: S603
+                while proc.poll() is None:
+                    if _closing_complete(ws):
+                        stop_reason = "closing_complete"
+                        _stop_child(proc)
+                        break
+                    if _all_solved(ws):
+                        stop_reason = "all_solved"
+                        _stop_child(proc)
+                        break
+                    if now() >= deadline:
+                        stop_reason = "deadline"
+                        _stop_child(proc)
+                        break
+                    time.sleep(0.2)
+                proc_rc = proc.wait()
+                last_rc = 0 if stop_reason else proc_rc
             except FileNotFoundError:
                 last_rc = 127
                 log({"ts": int(now()), "act": "commander_missing", "cmd": cmd[0]})
                 break
+            finally:
+                _untrack(proc)
             log({"ts": int(now()), "act": "commander_exit", "attempt": attempt,
-                 "code": last_rc, "elapsed_s": int(now() - t0)})
-            print(f"[commander] 指挥官退出 code={last_rc}")
-            if _closing_complete(ws) or now() >= deadline:
+                 "code": proc_rc if stop_reason else last_rc, "elapsed_s": int(now() - t0),
+                 **({"stopped": stop_reason} if stop_reason else {})})
+            print(f"[commander] 指挥官退出 code={last_rc}" + (f"（{stop_reason}）" if stop_reason else ""))
+            if _closing_complete(ws) or _all_solved(ws) or now() >= deadline:
                 break
             if COMMANDER_RESTART_SLEEP > 0:
                 time.sleep(COMMANDER_RESTART_SLEEP)
@@ -477,21 +608,35 @@ def run_commander(ws: Path) -> int:
             time.sleep(1)
         if not _closing_complete(ws):
             # watchdog 可能已死/无法重启：由 supervisor 最后兜底调一次 closeout
+            proc = None
             try:
-                subprocess.run([sys.executable, str(here / "commander" / "closeout.py"),
-                                "--workspace", str(ws), "--timeout", "60"],
-                               cwd=str(ws), timeout=75)
+                proc = _tracked_popen([sys.executable, str(here / "commander" / "closeout.py"),
+                                       "--workspace", str(ws), "--timeout", "60"],
+                                      cwd=str(ws))
+                proc.wait(timeout=75)
                 log({"ts": int(now()), "act": "closeout_fallback",
                      "complete": _closing_complete(ws)})
+            except subprocess.TimeoutExpired:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                log({"ts": int(now()), "act": "closeout_fallback_failed",
+                     "error": "TimeoutExpired"})
             except Exception as exc:  # noqa: BLE001
                 log({"ts": int(now()), "act": "closeout_fallback_failed",
                      "error": type(exc).__name__})
+            finally:
+                _untrack(proc)
         log({"ts": int(now()), "act": "commander_supervisor_done", "attempt": attempt,
              "closing_complete": _closing_complete(ws), "watchdog_alive": wd.poll() is None})
         return last_rc
     finally:
         try:
             wd_log.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cmd_log.close()
         except Exception:  # noqa: BLE001
             pass
 
@@ -504,6 +649,7 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     WS.mkdir(parents=True, exist_ok=True)
+    _start_orphan_reaper()
     if args.mode == "commander":
         return run_commander(WS)
     queue = load_json(Path(args.queue), None)

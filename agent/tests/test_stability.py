@@ -218,6 +218,123 @@ with open(sys.argv[1], "a", encoding="utf-8") as fh:
               and proc.returncode == 0,
               f"calls={calls} rc={proc.returncode} boot={boot.get('ok')} marker={marker} err={proc.stderr[-200:]}")
 
+        # ---------- 8. P0：zombie 识别 / 孤儿回收 / closeout 保留终态 ----------
+        if sys.platform.startswith("linux") and hasattr(os, "fork"):
+            def make_zombie() -> int:
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0)
+                for _ in range(200):
+                    try:
+                        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].strip()[:1]
+                    except (OSError, IndexError):
+                        state = ""
+                    if state == "Z":
+                        break
+                    time.sleep(0.01)
+                return pid
+
+            zpid = make_zombie()
+            check("pid_alive 对 zombie 返回 False", storage.pid_alive(zpid) is False, f"pid={zpid}")
+            check("stop_tree 对 zombie 直接视为已停止", storage.stop_tree(zpid) is True, f"pid={zpid}")
+            try:
+                os.waitpid(zpid, 0)
+            except ChildProcessError:
+                pass
+
+            if str(AGENT) not in sys.path:
+                sys.path.insert(0, str(AGENT))
+            main_mod = importlib.import_module("main")
+            zpid2 = make_zombie()
+            reaped = main_mod._reap_orphans()
+            gone = False
+            try:
+                os.waitpid(zpid2, os.WNOHANG)
+            except ChildProcessError:
+                gone = True
+            check("main._reap_orphans 回收孤儿 zombie", reaped >= 1 and gone, f"reaped={reaped} gone={gone}")
+
+            closeout_mod = importlib.import_module("closeout")
+            fin_ws = Path(tmp) / "fin_ws"
+            (fin_ws / "runs" / "wT").mkdir(parents=True)
+            original = {"state": "finished", "started_ts": 100.0, "ended_ts": 200.0, "challenge": "uc-t"}
+            (fin_ws / "runs" / "wT" / "status.json").write_text(json.dumps(original), encoding="utf-8")
+            with mock.patch.object(closeout_mod, "_kill_tree", return_value=False):
+                closeout_mod._stop_workers(fin_ws, {})
+            after = json.loads((fin_ws / "runs" / "wT" / "status.json").read_text(encoding="utf-8"))
+            check("closeout 不覆盖已终态工位的 state/ended_ts",
+                  after.get("state") == "finished" and after.get("ended_ts") == 200.0, str(after))
+
+        # ---------- 9. P1：report-input 回填 commander tokens + 官方结果 ----------
+        closeout_mod = importlib.import_module("closeout")
+        rep_ws = Path(tmp) / "rep_ws"
+        rep_ws.mkdir()
+        line = json.dumps({"type": "message_end", "message": {"role": "assistant",
+                                                              "usage": {"totalTokens": 1234}}})
+        (rep_ws / "commander.log").write_text(line + "\n", encoding="utf-8")
+        with mock.patch.object(closeout_mod, "_fetch_official",
+                               return_value={"score": 10600, "finish_confirmed": True, "status": "succeeded"}):
+            closeout_mod._update_report_input(rep_ws)
+        rid = json.loads((rep_ws / "report-input.json").read_text(encoding="utf-8"))
+        check("P1 report-input 写入 commander tokens + 官方结果",
+              rid.get("usage", {}).get("commander_tokens") == 1234
+              and rid.get("official", {}).get("score") == 10600
+              and rid.get("official", {}).get("finish_confirmed") is True, str(rid))
+        mapped = closeout_mod._official_from_report({
+            "attempt": {"status": "succeeded", "ranking": {"ranked": False},
+                        "summary": {"weightedScore": 0, "estimatedWeightedScore": 10600},
+                        "verdict": {"correct": True, "message": "all challenges solved"}}})
+        check("P1 official_from_report 映射正确",
+              mapped.get("score") == 10600 and mapped.get("finish_confirmed") is True, str(mapped))
+
+        # ---------- 10. P1：watchdog 全部解完后提前收口 ----------
+        early_ws = Path(tmp) / "early_ws"
+        early_ws.mkdir()
+        ids = ["uc-a", "uc-b"]
+        (early_ws / "state.json").write_text(json.dumps({
+            "start_ts": time.time(), "solved": ids, "submitted": ids,
+            "given_up": [], "parked": {}, "intel": []}), encoding="utf-8")
+        (early_ws / "challenges.json").write_text(json.dumps([
+            {"unique_code": "uc-a"}, {"unique_code": "uc-b"}]), encoding="utf-8")
+        env_early = {**os.environ, "ARENA_WORKSPACE": str(early_ws),
+                     "WINDOW_S": "18000", "WRAPUP_S": "1200",
+                     "MAX_MEM_PCT": "99", "MAX_LOAD": "99"}
+        for k in ("ARENA_TOKEN", "BENCHMARK_TOKEN", "CYBER_ARENA_ATTEMPT_ID",
+                  "CYBER_ARENA_SOLVER_TOKEN", "CYBER_ARENA_BASE"):
+            env_early.pop(k, None)
+        r_early = subprocess.run([sys.executable, str(WATCHDOG), "--once"],
+                                 capture_output=True, text=True, env=env_early, timeout=30)
+        emarker = (json.loads((early_ws / ".closing.json").read_text(encoding="utf-8"))
+                   if (early_ws / ".closing.json").exists() else {})
+        check("P1 全部题目已解 → watchdog 提前收口 complete",
+              r_early.returncode == 0 and emarker.get("phase") == "complete"
+              and (early_ws / "summary.md").exists(),
+              f"rc={r_early.returncode} marker={emarker} err={r_early.stderr[-200:]}")
+
+        # ---------- 11. P1：main 到 deadline 终止仍在运行的 commander ----------
+        kill_ws = Path(tmp) / "kill_ws"
+        kill_ws.mkdir()
+        fake_long = kill_ws / "fake_long.py"
+        fake_long.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        env_kill = {**os.environ, "ARENA_WORKSPACE": str(kill_ws),
+                    "WINDOW_S": "2", "WRAPUP_S": "1", "TICK_S": "1",
+                    "COMMANDER_RESTART_SLEEP": "0.2", "CLOSEOUT_WAIT_S": "8",
+                    "COMMANDER_CMD": f'"{sys.executable}" "{fake_long}"',
+                    "AGENT_CMD": f'"{sys.executable}" "-c" "pass"'}
+        for k in ("ARENA_TOKEN", "BENCHMARK_TOKEN", "CYBER_ARENA_ATTEMPT_ID",
+                  "CYBER_ARENA_SOLVER_TOKEN", "CYBER_ARENA_BASE"):
+            env_kill.pop(k, None)
+        t_kill = time.time()
+        p_kill = subprocess.run([sys.executable, str(MAIN), "--mode", "commander"],
+                                capture_output=True, text=True, env=env_kill, timeout=20)
+        elapsed_kill = time.time() - t_kill
+        kmarker = (json.loads((kill_ws / ".closing.json").read_text(encoding="utf-8"))
+                   if (kill_ws / ".closing.json").exists() else {})
+        check("P1 main 到 deadline 终止 commander 并完成收口",
+              p_kill.returncode == 0 and kmarker.get("phase") == "complete"
+              and elapsed_kill < 15,
+              f"rc={p_kill.returncode} elapsed={elapsed_kill:.1f} marker={kmarker} err={p_kill.stderr[-200:]}")
+
     print()
     if fails:
         print(f"FAILED: {len(fails)} -> {fails}")

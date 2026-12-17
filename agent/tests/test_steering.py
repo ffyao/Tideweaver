@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""新能力自测：中途插话（msg）+ 模型档位（tier）+ 租约冲突。
+"""新能力自测：中途插话（msg）+ 模型解析（flash-only）+ 租约冲突。
 
 跑法： python3 agent/tests/test_steering.py
 （不需要网络、不需要 token、不需要 pi；用假 agent 记录它收到的 prompt）
@@ -52,8 +52,7 @@ def main() -> int:
         fake.write_text(FAKE, encoding="utf-8")
         log = ws / "prompts.log"
         base = {"AGENT_CMD": f'"{sys.executable}" "{fake}"', "MAX_WORKERS": "4",
-                "PROMPT_LOG": str(log), "FAKE_SLEEP": "6", "SMART_MAX_CONCURRENT": "1",
-                "SMART_MAX_SPAWNS": "3"}
+                "PROMPT_LOG": str(log), "FAKE_SLEEP": "6"}
 
         # ---------- 1. 中途插话 ----------
         code, out = run(["spawn", "--name", "w1", "--challenge", "uc-1", "--budget", "60"], ws, base)
@@ -87,18 +86,21 @@ def main() -> int:
         check("第三轮带上了第二条插话", "第二条插话" in text2.split("===ROUND===")[-1], text2[-200:])
         run(["kill", "w1"], ws, base)
 
-        # ---------- 2. 档位闸门与记账 ----------
+        # ---------- 2. flash-only 模型（不区分普通/smart 档） ----------
         code, out = run(["spawn", "--name", "s1", "--challenge", "uc-2", "--budget", "30", "--tier", "smart"], ws, base)
-        check("smart 档第一个能开", code == 0 and out.get("tier") == "smart", str(out))
-        check("smart 档解析出模型", bool(out.get("model")), str(out))
-        code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "smart"], ws, base)
-        check("smart 并发满 → exit 3", code == 3, f"code={code} {out}")
+        check("flash-only: --tier smart 兼容并落到 flash",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
+        code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "flash"], ws, base)
+        check("flash-only: 无 smart 并发限制，第二个工位可开",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
         code, out = run(["spawn", "--name", "f1", "--challenge", "uc-4", "--budget", "30"], ws, base)
-        check("flash 档不占 smart 配额", code == 0 and out.get("tier") == "flash", str(out))
+        check("flash-only: 默认也是 flash", code == 0 and out.get("tier") == "flash", str(out))
 
         code, out = run(["board", "--json"], ws, base)
         tiers = (out or {}).get("tiers") or {}
-        check("board 报 smart 在跑数与配额", tiers.get("smart_live") == 1 and tiers.get("smart_spawned") == 1, str(tiers))
+        check("board 报 flash-only 且无 smart 用量",
+              tiers.get("mode") == "flash-only" and tiers.get("smart_live") == 0
+              and tiers.get("smart_spawned") == 0 and tiers.get("flash_model") == "deepseek-flash", str(tiers))
 
         # ---------- 3. 租约冲突 ----------
         code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30"], ws, base)
@@ -106,10 +108,10 @@ def main() -> int:
         code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30", "--force"], ws, base)
         check("--force 可抢", code == 0, str(out))
 
-        for name in ("s1", "f1", "w2"):
+        for name in ("s1", "s2", "f1", "w2"):
             run(["kill", name], ws, base)
         code, out = run(["list"], ws, base)
-        check("list 带档位字段", all("tier" in w for w in out.get("workers", [])), str(out)[:200])
+        check("list 带 tier 字段", all("tier" in w for w in out.get("workers", [])), str(out)[:200])
 
         # ---------- 4. tick/current：commander 模式按工位 status 推导 ----------
         tick_ws = ws / "tick_ws"
@@ -155,6 +157,31 @@ def main() -> int:
         code, out, data = run_tick([], {})
         check("tick 兼容 state.current → abandon",
               code == 0 and ">>> ADVICE: abandon" in out and "uc-legacy" in out, out[-200:])
+
+        # ---------- 5. 单工位 token 上限 ----------
+        tok_fake = ws / "fake_token_agent.py"
+        tok_fake.write_text('''import time
+print('{"type":"message_end","message":{"role":"assistant","usage":{"totalTokens":1000}}}', flush=True)
+time.sleep(30)
+''', encoding="utf-8")
+        env_tok = {**base, "AGENT_CMD": f'"{sys.executable}" "{tok_fake}"',
+                   "MAX_WORKER_TOKENS": "100"}
+        code, out = run(["spawn", "--name", "tok1", "--challenge", "uc-tok", "--budget", "60"],
+                        ws, env_tok)
+        check("token-cap: spawn 成功", code == 0 and out.get("ok") is True, str(out))
+        st_tok = {}
+        for _ in range(30):
+            p = ws / "runs" / "tok1" / "status.json"
+            if p.exists():
+                st_tok = json.loads(p.read_text(encoding="utf-8"))
+                if st_tok.get("state") in ("exited", "finished", "failed", "timeout", "killed"):
+                    break
+            time.sleep(0.2)
+        log_text = (ws / "log.jsonl").read_text(encoding="utf-8") if (ws / "log.jsonl").exists() else ""
+        check("token-cap: 超过 MAX_WORKER_TOKENS 立即停止工位",
+              st_tok.get("error") == "token_limit" and st_tok.get("state") == "exited"
+              and "worker_token_limit" in log_text, str(st_tok))
+        run(["kill", "tok1"], ws, env_tok)
 
     print()
     if fails:

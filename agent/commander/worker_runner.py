@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""worker_runner.py —— 工位运行器：把多次 agent 调用组织成可分回合的工位。
+"""worker_runner.py —— 工位运行器：把"一次性 pi 进程"改造成**可分回合对话**的工位。
+
+背景：平台不提供 tmux，`pi -p` 又只能一次性喂一段 prompt。因此“向运行中的
+会话插话”在本地没有等价物，这个运行器补上这一环：
 
     worker.py spawn → worker_runner.py（本文件，常驻）
-                         └─ round 1: agent "<任务书>"          ← 正常开工
-                         └─ round 2: agent "<插话 + 任务书>"    ← 收到 msg 之后
+                         └─ round 1: pi -p "<任务书>"          ← 正常开工
+                         └─ round 2: pi -p "<插话 + 任务书摘要>"  ← 指挥官 msg 之后
                          └─ ...
 
 规则：
   · 每轮开始前读 runs/<name>/inbox.jsonl，把**还没消费**的插话拼进 prompt（最新最后）
-  · 轮次之间不重建模型上下文：所有记忆保存在文件里（notes/board/state）
+  · 轮次之间不重建上下文以外的状态：所有记忆仍在文件里（notes/board/state）
   · 收件箱空了就结束（正常收工）；还有就再开一轮，最多 MAX_ROUNDS 轮
-  · `worker.py msg --interrupt` 给正在跑的 agent 子进程发 SIGINT，让它提前结束本轮，
-    下一条指令在下一轮生效
+  · `worker.py msg --interrupt` 会给正在跑的 pi 发 SIGINT，让它提前结束本轮，
+    从而在秒级把新指令送进去（这就是"中途插话"）
 
 环境变量：
   AGENT_CMD       worker 的 agent 启动命令（默认 pi -p）
@@ -32,7 +35,7 @@ import sys
 import time
 from pathlib import Path
 
-from storage import TERMINAL, lock, read_json, write_json, stop_tree
+from storage import TERMINAL, append_json, lock, read_json, write_json, stop_tree
 from leases import owned, release, renew
 from status import read_status as _read_status, update_status as _update_status, write_status_locked as _write_status_locked
 
@@ -47,6 +50,101 @@ RUNS = WS / "runs"
 MAX_ROUNDS = int(os.environ.get("RUNNER_MAX_ROUNDS", "6"))
 ROUND_S = int(os.environ.get("RUNNER_ROUND_S", "0"))  # 0 = 用剩余预算
 AGENT_CMD = os.environ.get("AGENT_CMD") or "pi -p"
+try:
+    MAX_WORKER_TOKENS = int(os.environ.get("MAX_WORKER_TOKENS", "20000000"))
+except ValueError:
+    MAX_WORKER_TOKENS = 20_000_000
+if MAX_WORKER_TOKENS < 0:
+    MAX_WORKER_TOKENS = 0
+
+
+def _usage_total(usage) -> int:
+    if not isinstance(usage, dict):
+        return 0
+
+    def num(value) -> float:
+        if isinstance(value, bool):
+            return 0.0
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return value if value >= 0 else 0.0
+
+    for key in ("totalTokens", "total_tokens"):
+        if usage.get(key) is not None:
+            return int(num(usage.get(key)))
+    for keys in (
+        ("input", "output", "cacheRead", "cacheWrite"),
+        ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"),
+        ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"),
+    ):
+        if usage.get(keys[0]) is not None and usage.get(keys[1]) is not None:
+            return int(sum(num(usage.get(k)) for k in keys))
+    return 0
+
+
+class _TokenMeter:
+    """增量读取 pi --mode json 事件流，统计本工位累计 token；超过上限返回 True。"""
+
+    def __init__(self, path: Path, limit: int):
+        self.path = path
+        self.limit = max(0, int(limit))
+        self.total = 0
+        self.offset = 0
+        self.partial = b""
+        self.last_scan = 0.0
+        if self.limit > 0 and path.exists():
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                raw = b""
+            if raw:
+                lines = raw.split(b"\n")
+                tail = lines.pop()
+                for line in lines:
+                    self.total += self._line_tokens(line)
+                self.offset = len(raw)
+                if tail:
+                    self.partial = tail
+
+    @staticmethod
+    def _line_tokens(raw: bytes) -> int:
+        if b'"message_end"' not in raw:
+            return 0
+        try:
+            event = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, TypeError):
+            return 0
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            return 0
+        msg = event.get("message") or {}
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return 0
+        return _usage_total(msg.get("usage") or event.get("usage"))
+
+    def exceeded(self, now: float) -> bool:
+        if self.limit <= 0:
+            return False
+        if now - self.last_scan >= 0.5:
+            self.last_scan = now
+            try:
+                size = self.path.stat().st_size
+                if size < self.offset:
+                    self.offset, self.partial = 0, b""
+                with self.path.open("rb") as fh:
+                    fh.seek(self.offset)
+                    data = fh.read()
+                    self.offset += len(data)
+            except OSError:
+                data = b""
+            if data:
+                buf = self.partial + data
+                lines = buf.split(b"\n")
+                self.partial = lines.pop()
+                for line in lines:
+                    self.total += self._line_tokens(line)
+        return self.total >= self.limit > 0
 
 # 收到 SIGINT 时不要跟着死：那是 worker.py msg --interrupt 打给"本轮 pi"的信号，
 # 我们要活着进入下一轮。给 pi 单独开进程组，信号由 worker.py 定向发给它。
@@ -188,7 +286,8 @@ def main(argv: list[str]) -> int:
             cmd += ["--mode", "json"]
 
     size_before = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
-    stopped, timed_out = False, False
+    stopped, timed_out, token_limited = False, False, False
+    token_meter = _TokenMeter(d / "stdout.log", MAX_WORKER_TOKENS)
     while round_no < MAX_ROUNDS and not _STOP["flag"]:
         current = _read_status(d)
         uc = str(current.get("challenge") or "")
@@ -249,6 +348,19 @@ def main(argv: list[str]) -> int:
                     stopped = True; _kill_tree(proc); break
                 if time.monotonic() >= deadline:
                     timed_out = True; _kill_tree(proc); break
+                if token_meter.exceeded(time.monotonic()):
+                    token_limited = True
+                    timed_out = True
+                    _kill_tree(proc)
+                    try:
+                        append_json(WS / "log.jsonl", {
+                            "ts": int(time.time()), "act": "worker_token_limit",
+                            "worker": name, "uc": uc, "tokens": int(token_meter.total),
+                            "limit": MAX_WORKER_TOKENS,
+                        })
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 if time.monotonic() >= heartbeat:
                     if not renew(WS, str(current.get("challenge") or ""), name):
                         stopped = True; _kill_tree(proc); break
@@ -283,7 +395,10 @@ def main(argv: list[str]) -> int:
         return 0
     size_after = (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
     final = "exited" if timed_out or size_after - size_before < 200 else "finished"
-    save_status(d, {"state": final, "ended_ts": time.time(), "round": round_no, "output_bytes": size_after}, generation)
+    extra = {"error": "token_limit", "tokens": int(token_meter.total),
+             "token_limit": MAX_WORKER_TOKENS} if token_limited else {}
+    save_status(d, {"state": final, "ended_ts": time.time(), "round": round_no,
+                    "output_bytes": size_after, **extra}, generation)
     if final == "finished":
         release_generation(d, str(latest.get("challenge") or ""), name, generation)
     return 0

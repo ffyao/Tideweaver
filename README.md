@@ -7,7 +7,7 @@ Tideweaver 是一个面向 Cyber Arena 的自主 CTF / 安全挑战解题 Agent�
 - **Commander + Worker 分层**：Commander 读战况、派活、控制节奏、封存/解封题目，不直接解题；Worker 只处理自己的题目。
 - **文件化记忆**：全局进度、事实黑板、题目笔记、交接单、工位租约、收件箱和待补交 flag 全部落盘，进程重启或被杀后可恢复。
 - **故障恢复**：启动前 preflight 检查；Watchdog 处理worker 监控、预算超时与收口；Commander 退出后由 supervisor 自动重启；JSON 状态损坏时回退 `.bak`；closeout 失败持续重试。
-- **模型档位**：Worker 支持 `flash` / `smart` 两档模型与并发、总次数配额，可按题目阶段升降档。
+- **统一模型**：所有角色与 Worker 统一使用 `deepseek-flash`（可通过 `TIER_FLASH_MODEL` 覆盖）；`--tier smart` 仅作兼容别名。
 - **平台协议封装**：`solver.py` 处理 token 交换、401/429 重试、附件原始字节下载、幂等提交、多 flag 与 `pending` 待补交；`tick.py` 输出统一的阶段建议。
 - **到点收口**：停止 worker、补交 pending flag、尝试 `finish`、生成 `summary.{json,md,html}` 和 `metrics.json`。
 - **可复现镜像**：Dockerfile 固定 Node、pi 与 Python 依赖版本，运行期无需联网安装工具。
@@ -124,10 +124,9 @@ main.py --mode commander
 | `COMMANDER_CMD` | `pi --no-approve --no-context-files --append-system-prompt "<COMMANDER.md>" -p` | Commander 启动命令 |
 | `AGENT_CMD` | `pi --no-approve --no-context-files -p` | Worker 启动命令 |
 | `COMMANDER_TASK` | 空 | 追加到 Commander 提示词的额外任务说明 |
-| `TIER_FLASH_MODEL` | `deepseek-flash` | flash 档模型 |
-| `TIER_SMART_MODEL` | `deepseek-v4-pro` | smart 档模型 |
-| `SMART_MAX_CONCURRENT` | `2` | smart 工位同时运行上限 |
-| `SMART_MAX_SPAWNS` | `6` | smart 工位总开启次数上限 |
+| `TIER_FLASH_MODEL` | `deepseek-flash` | Worker 与 Commander 默认模型 |
+| `COMMANDER_MODEL` | 同 `TIER_FLASH_MODEL` | Commander 模型覆盖 |
+| `MAX_WORKER_TOKENS` | `20000000` | 单个 Worker 累计 token 上限；`0` 表示关闭 |
 | `MAX_MEM_PCT` | `70` | 资源准入：内存占用百分比上限 |
 | `MAX_LOAD` | `3.5` | 资源准入：load1 上限 |
 | `MAX_429_RECENT` | `5` | 资源准入：最近日志 429 次数上限 |
@@ -142,7 +141,7 @@ main.py --mode commander
 
 ```
 <workspace>/
-├── state.json                 全局进度（solved / submitted / parked / intel / audit / tiers）
+├── state.json                 全局进度（solved / submitted / parked / intel / audit 等）
 ├── challenges.json            平台题目缓存
 ├── queue.json / queue.sync.json
 ├── board/facts.jsonl          只追加的事实/意图/失败/交接记录

@@ -1,4 +1,4 @@
-# 运行时契约 v1.2
+# 运行时契约 v1.3
 
 本文件定义 Tideweaver 各组件之间的文件格式与命令接口。契约遵循 **add-only** 演进：可以新增可选字段和命令，不修改已有字段语义；破坏性变更必须提升版本号并记录到 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -28,7 +28,7 @@
 | `parked` | `{uc: {reason, ts}}` | worker.py park | 已封存题目与原因 |
 | `intel` | string[] | worker.py intel | 可迁移技巧，最近 20 条 |
 | `audit` | `{ts, left_s, note}` | worker.py audit | 半场审计记录 |
-| `tiers` | `{smart: {spawned, first_ts, last_ts}}` | worker.py spawn | smart 档位使用账本 |
+| `tiers` | object | 兼容保留 | 旧 smart 档位账本；flash-only 模式不再写入 |
 | `flags` | `{uc: [flag_id...]}` | solver.py | 多 flag 题已提交的 flag_id 列表 |
 
 不变式：
@@ -232,7 +232,7 @@ ttl: 1200
 |---|---|
 | `test_solver.py` | solver 通道、401/429、多 flag、pending、附件与幂等 |
 | `test_commander.py` | worker 生命周期、看护、资源准入 |
-| `test_steering.py` | 插话 seq、档位、租约与 tick |
+| `test_steering.py` | 插话 seq、模型解析、租约与 tick |
 | `test_toolbox.py` | 环境卡注入与 toolbox 文件约束 |
 | `test_stability.py` | 状态机、损坏恢复、supervisor、closeout 重试与锁 |
 
@@ -240,6 +240,6 @@ ttl: 1200
 
 ## 12. 版本
 
-- 当前版本 **v1.2**（add-only）；
+- 当前版本 **v1.3**（add-only）；
 - 未登记字段会被 `ops/contracts_check.py` 判为失败；
 - 变更记录追加到 `contracts/CHANGELOG.md`。

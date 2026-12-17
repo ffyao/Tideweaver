@@ -78,7 +78,9 @@ python3 /opt/agent/main.py --mode commander
 | `AGENT_CMD` | Worker 启动命令，默认 `pi --no-approve --no-context-files -p` |
 | `COMMANDER_CMD` | Commander 启动命令（默认会追加 `--append-system-prompt COMMANDER.md -p`） |
 | `COMMANDER_TASK` | 可选，附加给 Commander 的任务说明 |
-| `TIER_FLASH_MODEL` / `TIER_SMART_MODEL` | 模型档位覆盖，默认 `deepseek-flash` / `deepseek-v4-pro` |
+| `TIER_FLASH_MODEL` | 统一模型覆盖，默认 `deepseek-flash` |
+| `COMMANDER_MODEL` | Commander 模型覆盖，默认同 `TIER_FLASH_MODEL` |
+| `MAX_WORKER_TOKENS` | 单个 Worker 累计 token 上限，默认 `20000000` |
 
 ### 凭据模式
 

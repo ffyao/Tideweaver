@@ -577,6 +577,12 @@ def cmd_finish(auth: Auth, _: list[str]) -> int:
     log({"act": "finish", "status": status})
     if status in (200, 201, 204):
         return emit({"ok": True, "status": status, "detail": ""}, EXIT_OK, auth)
+    if status == 409:
+        # attempt 已经由平台自动收口（例如全题解完）时，finish 是幂等成功而非失败。
+        detail = reason_of(raw)
+        log({"act": "finish", "status": status, "already_ended": True})
+        return emit({"ok": True, "status": status, "detail": detail, "already_ended": True},
+                    EXIT_OK, auth)
     return _http_error(auth, status, raw, retry_after)
 
 

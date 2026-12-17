@@ -333,6 +333,10 @@ def _run_hardening_tests(check) -> None:
             if u.path == "/openapi/v1/challenges/start":
                 state_box["started"].add((q.get("unique_code") or [""])[0])
                 return self._send(200, {"started": True})
+            if u.path == "/openapi/v1/challenges/finish":
+                if state_box["ended"]:
+                    return self._send(409, {"reason": "attempt already ended"})
+                return self._send(200, {"finished": True})
             if u.path == "/openapi/v1/challenges/submit":
                 if state_box["ended"]:
                     return self._send(409, {"reason": "attempt already ended"})
@@ -522,6 +526,12 @@ def _run_hardening_tests(check) -> None:
             code, out, _, _ = invoke(["submit", "uc-other", "rwctf{x}"], ws, {"BENCHMARK_TOKEN": "tok-rl"})
             check("G3 409 attempt ended → 退出码 4",
                   code == 4 and out.get("status") == 409, f"code={code} out={out}")
+
+            # finish 遇到 attempt 已结束（409）→ 幂等成功，不当作失败
+            code, out, _, _ = invoke(["finish"], ws, {"BENCHMARK_TOKEN": "tok-rl"})
+            check("P1 finish 409 already ended → ok + already_ended",
+                  code == 0 and out.get("ok") is True and out.get("already_ended") is True
+                  and out.get("status") == 409, f"code={code} out={out}")
     finally:
         srv.shutdown()
 
