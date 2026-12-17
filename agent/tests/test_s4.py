@@ -218,6 +218,53 @@ with open(sys.argv[1], "a", encoding="utf-8") as fh:
               and proc.returncode == 0,
               f"calls={calls} rc={proc.returncode} boot={boot.get('ok')} marker={marker} err={proc.stderr[-200:]}")
 
+        # ---------- 8. P0：zombie 识别 / 孤儿回收 / closeout 保留终态 ----------
+        if sys.platform.startswith("linux") and hasattr(os, "fork"):
+            def make_zombie() -> int:
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0)
+                for _ in range(200):
+                    try:
+                        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].strip()[:1]
+                    except (OSError, IndexError):
+                        state = ""
+                    if state == "Z":
+                        break
+                    time.sleep(0.01)
+                return pid
+
+            zpid = make_zombie()
+            check("pid_alive 对 zombie 返回 False", s4io.pid_alive(zpid) is False, f"pid={zpid}")
+            check("stop_tree 对 zombie 直接视为已停止", s4io.stop_tree(zpid) is True, f"pid={zpid}")
+            try:
+                os.waitpid(zpid, 0)
+            except ChildProcessError:
+                pass
+
+            if str(AGENT) not in sys.path:
+                sys.path.insert(0, str(AGENT))
+            main_mod = importlib.import_module("main")
+            zpid2 = make_zombie()
+            reaped = main_mod._reap_orphans()
+            gone = False
+            try:
+                os.waitpid(zpid2, os.WNOHANG)
+            except ChildProcessError:
+                gone = True
+            check("main._reap_orphans 回收孤儿 zombie", reaped >= 1 and gone, f"reaped={reaped} gone={gone}")
+
+            closeout_mod = importlib.import_module("closeout")
+            fin_ws = Path(tmp) / "fin_ws"
+            (fin_ws / "runs" / "wT").mkdir(parents=True)
+            original = {"state": "finished", "started_ts": 100.0, "ended_ts": 200.0, "challenge": "uc-t"}
+            (fin_ws / "runs" / "wT" / "status.json").write_text(json.dumps(original), encoding="utf-8")
+            with mock.patch.object(closeout_mod, "_kill_tree", return_value=False):
+                closeout_mod._stop_workers(fin_ws, {})
+            after = json.loads((fin_ws / "runs" / "wT" / "status.json").read_text(encoding="utf-8"))
+            check("closeout 不覆盖已终态工位的 state/ended_ts",
+                  after.get("state") == "finished" and after.get("ended_ts") == 200.0, str(after))
+
     print()
     if fails:
         print(f"FAILED: {len(fails)} -> {fails}")

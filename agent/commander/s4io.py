@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 import subprocess
@@ -141,6 +142,22 @@ def event(ws, module, worker, kind, state, summary):
     append_json(Path(ws) / "log.jsonl", row)
 
 
+def _linux_proc_state(pid: int) -> str:
+    """读取 /proc/<pid>/stat 的进程状态字母；读不到返回空串。"""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read()
+        # comm 可能含空格/括号，从最后一个 ')' 之后取状态字段
+        tail = data.rsplit(b")", 1)
+        if len(tail) == 2:
+            field = tail[1].strip().split(None, 1)
+            if field:
+                return field[0].decode("ascii", "ignore")[:1]
+    except OSError:
+        pass
+    return ""
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -161,6 +178,10 @@ def pid_alive(pid: int) -> bool:
         ok = api.GetExitCodeProcess(h, ctypes.byref(code))
         api.CloseHandle(h)
         return not ok or code.value == 259
+    if sys.platform.startswith("linux"):
+        # 已退出但未被父进程回收的 zombie 仍能通过 kill(pid, 0)，但不算活着。
+        if _linux_proc_state(pid) in ("Z", "X"):
+            return False
     try:
         os.kill(pid, 0)
         return True

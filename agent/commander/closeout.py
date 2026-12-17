@@ -89,6 +89,11 @@ def _stop_workers(ws: Path, outcomes: dict) -> None:
                 outcomes.setdefault("workers", {})[d.name] = result
                 if all(result.values()):
                     _release_claims(ws, d.name, st.get("challenge"))
+                elif terminal:
+                    # 已经是终态（finished/timeout/...）的历史记录不得被收口覆盖：
+                    # 保留原来的 state / ended_ts，避免指标时间区间全部失真。
+                    event(ws, "closeout", d.name, "stop_unconfirmed",
+                          str(st.get("state")), "已终态工位进程停止未确认，保留原状态")
                 else:
                     st.update({"state": "wrap_failed", "ended_ts": _now()})
                     write_status_locked(d, st, terminal_override=True)
