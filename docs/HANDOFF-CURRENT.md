@@ -6,7 +6,7 @@
 ## 0. 一句话现状
 
 - 仓库 `/root/Tideweaver`（GitHub `ffyao/Tideweaver`，remote 已切 SSH）。
-- **`main` = `d1bb2b0`**：包含 P0 修复、稳定性阶段 1、Windows pi→node 修复；四套旧测试 + 新 `test_s4` 共 **116 PASS**。
+- **`main` = `bf86af5`**（代码基线 `d1bb2b0` + 本交接文档）：包含 P0 修复、稳定性阶段 1、Windows pi→node 修复；四套旧测试 + 新 `test_s4` 共 **116 PASS**。
 - **`ws/s1-flash-only` = `392c77c`**（未合并 main）：全角色统一 `deepseek-flash`，不区分 smart/flash；也含 Windows 修复；测试 **115 PASS**。
 - **镜像 v2 尚未在本地构建/上传，hosted 首跑五项未做，interactive 测试场未实跑，报名仍 pending。**
 - 主沙箱（当前环境）只有约 3.8 GiB 内存 / 可用 <1 GiB，**不要在这里 build 镜像**；构建需在有 Docker 的构建机。
@@ -131,7 +131,7 @@ python3 agent/main.py --mode commander
 ## 6. 未完成/待办（按优先级）
 
 ### P0 交付链
-1. **确定构建分支**：main `d1bb2b0`（保留 smart/flash，需处理 commander 模型）还是 `ws/s1-flash-only` `392c77c`（统一 flash）；决定后从该分支 build v2、记录 sha256。
+1. **确定构建分支**：main `bf86af5`（代码基线 `d1bb2b0`，保留 smart/flash，需处理 commander 模型）还是 `ws/s1-flash-only` `392c77c`（统一 flash）；决定后从该分支 build v2、记录 sha256。
 2. **上传镜像 → 建狩猎镜 → hosted 首跑五项**。
 3. **interactive 测试场实跑**（按 5.1；先 `solver.py token/list` 确认）。
 4. **测试场真环境题**：`solver.py start <uc>` → 等约 5 分钟 → 检查 `container_addr` 可达 → `close`。
@@ -155,7 +155,7 @@ python3 agent/main.py --mode commander
 - `main.py` 默认 `COMMANDER_CMD` 在 main 分支不含 `--model`；如用 main 正式跑需设置或合入 flash-only。
 
 ## 7. 关键 GitHub 状态
-- 仓库 `ffyao/Tideweaver`，public，main `d1bb2b0`。
+- 仓库 `ffyao/Tideweaver`，public，main `bf86af5`（代码基线 `d1bb2b0`）。
 - 已合并 PR：`#1` `#2` `#8` `#9` `#11` `#12` `#13` `#15` `#16` `#17`（`#13` 为 S4 大改，`#15` P0，`#16` 稳定性阶段1，`#17` Windows 修复）。
 - 分支：`ws/s1-flash-only` 在 remote；其他历史分支停在旧 commit。
 - PR/issue 操作用 GitHub token 在本机仓库外文件（权限 600），不写入仓库；如丢失需用户新发 token。
