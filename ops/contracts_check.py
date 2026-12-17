@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""contracts_check.py —— 契约（v1.3）的机械校验（只读，不改任何文件）。
+"""contracts_check.py —— 契约（v1.4）的机械校验（只读，不改任何文件）。
 
 用法：
   python3 ops/contracts_check.py --workspace /path/to/ws

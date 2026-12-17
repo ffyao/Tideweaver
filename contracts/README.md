@@ -2,7 +2,7 @@
 
 运行时文件格式与命令接口契约。
 
-- [`contracts-v1.md`](contracts-v1.md) — 当前版本 v1.2（add-only）
+- [`contracts-v1.md`](contracts-v1.md) — 当前版本 v1.4（add-only）
 - [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录
 
 规则：

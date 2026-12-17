@@ -1,4 +1,4 @@
-# 运行时契约 v1.3
+# 运行时契约 v1.4
 
 本文件定义 Tideweaver 各组件之间的文件格式与命令接口。契约遵循 **add-only** 演进：可以新增可选字段和命令，不修改已有字段语义；破坏性变更必须提升版本号并记录到 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -28,7 +28,7 @@
 | `parked` | `{uc: {reason, ts}}` | worker.py park | 已封存题目与原因 |
 | `intel` | string[] | worker.py intel | 可迁移技巧，最近 20 条 |
 | `audit` | `{ts, left_s, note}` | worker.py audit | 半场审计记录 |
-| `tiers` | object | 兼容保留 | 旧 smart 档位账本；flash-only 模式不再写入 |
+| `tiers` | object | worker.py spawn | smart 档使用账本；仅 `SMART_ENABLED=1` 且实际启用 smart 时写入 |
 | `flags` | `{uc: [flag_id...]}` | solver.py | 多 flag 题已提交的 flag_id 列表 |
 
 不变式：
@@ -156,6 +156,20 @@ ttl: 1200
 - 读取优先 `queue.json`，不存在时退回 `queue.sync.json`；
 - `category` 枚举：`web | pwn | crypto | rev | misc | mixed`。
 
+### 4.5 模型档位
+
+| 环境变量 | 默认 | 语义 |
+|---|---|---|
+| `SMART_ENABLED` | `0` | `0`：全部工位落 flash，`--tier smart` 仅作兼容别名；`1`：允许 smart 档 |
+| `TIER_FLASH_MODEL` | `deepseek-flash` | flash 档模型 |
+| `TIER_SMART_MODEL` | `deepseek-v4-pro` | smart 档模型 |
+| `SMART_MAX_CONCURRENT` | `2` | smart 工位同时运行上限 |
+| `SMART_MAX_SPAWNS` | `6` | smart 工位全场累计上限 |
+
+- 仅在 `SMART_ENABLED=1` 且 `--tier smart` 时，工位才以 `tier=smart` 运行并计入 `state.json.tiers.smart`；
+- `SMART_MAX_CONCURRENT` / `SMART_MAX_SPAWNS` 为 `0` 时等价于禁止 smart；`--force` 可绕过闸门；
+- 显式 `--model M` 优先于档位映射。
+
 ## 5. 指标 `metrics.json`
 
 位置：`$ARENA_WORKSPACE/metrics.json`，由 `commander/metrics.py` 的 `refresh` 写入。
@@ -232,7 +246,7 @@ ttl: 1200
 |---|---|
 | `test_solver.py` | solver 通道、401/429、多 flag、pending、附件与幂等 |
 | `test_commander.py` | worker 生命周期、看护、资源准入 |
-| `test_steering.py` | 插话 seq、模型解析、租约与 tick |
+| `test_steering.py` | 插话 seq、模型档位（默认 flash-only / smart 可选）、租约与 tick |
 | `test_toolbox.py` | 环境卡注入与 toolbox 文件约束 |
 | `test_stability.py` | 状态机、损坏恢复、supervisor、closeout 重试与锁 |
 
@@ -240,6 +254,6 @@ ttl: 1200
 
 ## 12. 版本
 
-- 当前版本 **v1.3**（add-only）；
+- 当前版本 **v1.4**（add-only）；
 - 未登记字段会被 `ops/contracts_check.py` 判为失败；
 - 变更记录追加到 `contracts/CHANGELOG.md`。

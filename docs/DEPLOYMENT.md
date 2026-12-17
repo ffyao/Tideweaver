@@ -80,6 +80,10 @@ python3 /opt/agent/main.py --mode commander
 | `COMMANDER_TASK` | 可选，附加给 Commander 的任务说明 |
 | `TIER_FLASH_MODEL` | 统一模型覆盖，默认 `deepseek-flash` |
 | `COMMANDER_MODEL` | Commander 模型覆盖，默认同 `TIER_FLASH_MODEL` |
+| `SMART_ENABLED` | `1` 时允许 smart 档，默认 `0`（全部落 flash） |
+| `TIER_SMART_MODEL` | smart 档模型，默认 `deepseek-v4-pro` |
+| `SMART_MAX_CONCURRENT` | smart 工位同时运行上限，默认 `2` |
+| `SMART_MAX_SPAWNS` | smart 工位全场累计上限，默认 `6` |
 | `MAX_WORKER_TOKENS` | 单个 Worker 累计 token 上限，默认 `20000000` |
 
 ### 凭据模式

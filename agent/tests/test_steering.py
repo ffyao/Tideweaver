@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""新能力自测：中途插话（msg）+ 模型解析（flash-only）+ 租约冲突。
+"""新能力自测：中途插话（msg）+ 模型档位（默认 flash-only，smart 可启用）+ 租约冲突。
 
 跑法： python3 agent/tests/test_steering.py
 （不需要网络、不需要 token、不需要 pi；用假 agent 记录它收到的 prompt）
@@ -86,21 +86,46 @@ def main() -> int:
         check("第三轮带上了第二条插话", "第二条插话" in text2.split("===ROUND===")[-1], text2[-200:])
         run(["kill", "w1"], ws, base)
 
-        # ---------- 2. flash-only 模型（不区分普通/smart 档） ----------
+        # ---------- 2a. 默认 flash-only（smart 能力关闭） ----------
         code, out = run(["spawn", "--name", "s1", "--challenge", "uc-2", "--budget", "30", "--tier", "smart"], ws, base)
-        check("flash-only: --tier smart 兼容并落到 flash",
-              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
+        check("默认: --tier smart 兼容并落到 flash",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash"
+              and out.get("requested_tier") == "smart", str(out))
         code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "flash"], ws, base)
-        check("flash-only: 无 smart 并发限制，第二个工位可开",
+        check("默认: 无 smart 并发限制，第二个工位可开",
               code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
         code, out = run(["spawn", "--name", "f1", "--challenge", "uc-4", "--budget", "30"], ws, base)
-        check("flash-only: 默认也是 flash", code == 0 and out.get("tier") == "flash", str(out))
+        check("默认: 不传 tier 也是 flash", code == 0 and out.get("tier") == "flash", str(out))
 
         code, out = run(["board", "--json"], ws, base)
         tiers = (out or {}).get("tiers") or {}
-        check("board 报 flash-only 且无 smart 用量",
-              tiers.get("mode") == "flash-only" and tiers.get("smart_live") == 0
-              and tiers.get("smart_spawned") == 0 and tiers.get("flash_model") == "deepseek-flash", str(tiers))
+        check("默认 board 报 flash-only",
+              tiers.get("mode") == "flash-only" and tiers.get("smart_enabled") is False
+              and tiers.get("smart_live") == 0 and tiers.get("smart_spawned") == 0, str(tiers))
+
+        # ---------- 2b. smart 能力保留：显式开启后可用 ----------
+        smart_ws = ws / "smart_ws"
+        smart_ws.mkdir()
+        smart_env = {**base, "SMART_ENABLED": "1", "TIER_SMART_MODEL": "test-smart",
+                     "SMART_MAX_CONCURRENT": "1", "SMART_MAX_SPAWNS": "3"}
+        code, out = run(["spawn", "--name", "m1", "--challenge", "uc-5", "--budget", "30", "--tier", "smart"],
+                        smart_ws, smart_env)
+        check("smart 启用: 第一个能开并解析模型",
+              code == 0 and out.get("tier") == "smart" and out.get("model") == "test-smart", str(out))
+        code, out = run(["spawn", "--name", "m2", "--challenge", "uc-6", "--budget", "30", "--tier", "smart"],
+                        smart_ws, smart_env)
+        check("smart 启用: 并发满 → exit 3", code == 3 and "smart" in str(out), f"code={code} {out}")
+        code, out = run(["spawn", "--name", "f2", "--challenge", "uc-7", "--budget", "30"],
+                        smart_ws, smart_env)
+        check("smart 启用: flash 不占 smart 配额",
+              code == 0 and out.get("tier") == "flash" and out.get("model") == "deepseek-flash", str(out))
+        code, out = run(["board", "--json"], smart_ws, smart_env)
+        tiers = (out or {}).get("tiers") or {}
+        check("smart 启用: board 报用量与配额",
+              tiers.get("mode") == "smart-enabled" and tiers.get("smart_live") == 1
+              and tiers.get("smart_spawned") == 1 and tiers.get("smart_cap") == 1, str(tiers))
+        for name in ("m1", "f2"):
+            run(["kill", name], smart_ws, smart_env)
 
         # ---------- 3. 租约冲突 ----------
         code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30"], ws, base)

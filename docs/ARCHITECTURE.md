@@ -144,7 +144,9 @@ Watchdog 不做调度决策，只执行确定性看护：
 
 ## 4. 模型与资源准入
 
-- 所有角色与 Worker 统一使用 `deepseek-flash`（`TIER_FLASH_MODEL` 可覆盖）；`--tier smart` 仅为兼容别名，实际仍落到 flash。
+- 默认 `SMART_ENABLED=0`：所有工位落到 `deepseek-flash`（`TIER_FLASH_MODEL` 可覆盖），`--tier smart` 仅作兼容别名。
+- 设置 `SMART_ENABLED=1` 后恢复 smart 档：`--tier smart` 使用 `TIER_SMART_MODEL`，并受 `SMART_MAX_CONCURRENT`（同时运行）与 `SMART_MAX_SPAWNS`（全场累计）限制；用量记入 `state.json.tiers.smart`。
+- 显式 `--model` 可覆盖单次工位的模型。
 - 单个 Worker 受 `MAX_WORKER_TOKENS` 累计 token 上限约束（默认 2000 万，`0` 表示关闭）。
 - 资源准入检查内存百分比、load1 与最近日志中的 429 次数；超限时 `spawn` 返回冲突（退出码 3），可用 `--force` 绕过。
 

@@ -53,7 +53,7 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 |---|---|
 | 看战况 | `worker.py board`（加 `--json` 给机器读） |
 | 缓存题目列表（同族聚类用） | `worker.py sync` |
-| 派人 | `worker.py spawn --name w1 --challenge <uc> --budget 1200`（统一 flash 模型，不需要 tier） |
+| 派人 | `worker.py spawn --name w1 --challenge <uc> --budget 1200`（默认 flash 模型；smart 需显式启用） |
 | **插话（新）** | `worker.py msg w1 "换源码审计角度，别再打黑盒"` —— 打断当前轮，下一轮带着这句话开始 |
 | 看它现在在干什么 | `worker.py peek w1` |
 | 同题换角度（先停旧工位再开新工位；当前租约是单持有者） | `worker.py kill w1` 后 `worker.py spawn --name w2 --challenge <uc> --budget 900 --mission "从源码审计角度打，w1 在黑盒上已停；先读 notes/handoff"`（或 `--force` 接管，会停止旧工位） |
@@ -64,11 +64,12 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 | 关人 | `worker.py kill w1 [--close]` |
 | 看平台进度 | `solver.py list` |
 
-**退出码**：`3` = 资源或状态冲突（车位满 / 已在跑 / 同题被占）→ 先 free 再重试；`4` = 终局 → 停止一切动作。
+**退出码**：`3` = 资源或状态冲突（车位满 / 已在跑 / 同题被占 / smart 配额满）→ 先 free 再重试；`4` = 终局 → 停止一切动作。
 
-**模型（flash-only）**：所有角色和工位统一使用 `deepseek-flash`（可用 `TIER_FLASH_MODEL` 覆盖），
-不区分普通/smart 档，也不再申请 smart 配额；`--tier smart` 仅作为兼容别名，实际仍落到 flash。
-`worker.py board` 会显示 `flash-only`。
+**模型（默认 flash-only）**：所有角色和工位默认使用 `deepseek-flash`（可用 `TIER_FLASH_MODEL` 覆盖）。
+smart 档能力保留但默认关闭：设置 `SMART_ENABLED=1` 后，`--tier smart` 才会使用
+`TIER_SMART_MODEL`，并受 `SMART_MAX_CONCURRENT` / `SMART_MAX_SPAWNS` 限制。
+当前策略仍以 flash 为主，非必要不启用 smart；`worker.py board` 会显示当前模式。
 
 ---
 
@@ -90,10 +91,10 @@ worker.py board            ← 看全局：谁在跑、谁卡了、解了几道
 | 0–5 分钟 | 让它继续，不发指令 |
 | 5–10 分钟 | `hint` 一条战术建议（你从 board 或情报里看到的） |
 | 10–20 分钟 | 换角度：先 `kill` 旧工位，再 `spawn` 新工位（预算 600–900；共享 notes/handoff） |
-| 20–30 分钟 | 再换一次角度/缩小范围（先 `kill` 旧工位，再 `spawn`，预算 900；flash-only 无升档） |
+| 20–30 分钟 | 再换一次角度/缩小范围（先 `kill` 旧工位，再 `spawn`，预算 900；默认不升档） |
 | 30 分钟（综合渗透 40 分钟） | **封存**：`park` + `kill --close`，写清原因（槽位预算是 36 分钟，这条线是保守的；高分题可放到 35 分钟） |
 
-**铁律**：所有工位统一 flash 模型；卡住优先 `hint`/`msg`/换角度，不区分档位。
+**铁律**：默认所有工位统一 flash 模型；smart 需显式启用并受配额限制。卡住优先 `hint`/`msg`/换角度。
 
 **插话优先于重派**：worker 跑偏时先 `msg` 一句具体指令（一次只一条），
 它会打断当前轮、带着你的话开下一轮 —— 比 kill 重派省一整个上下文。

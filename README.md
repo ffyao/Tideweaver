@@ -7,7 +7,7 @@ Tideweaver 是一个面向 Cyber Arena 的自主 CTF / 安全挑战解题 Agent�
 - **Commander + Worker 分层**：Commander 读战况、派活、控制节奏、封存/解封题目，不直接解题；Worker 只处理自己的题目。
 - **文件化记忆**：全局进度、事实黑板、题目笔记、交接单、工位租约、收件箱和待补交 flag 全部落盘，进程重启或被杀后可恢复。
 - **故障恢复**：启动前 preflight 检查；Watchdog 处理worker 监控、预算超时与收口；Commander 退出后由 supervisor 自动重启；JSON 状态损坏时回退 `.bak`；closeout 失败持续重试。
-- **统一模型**：所有角色与 Worker 统一使用 `deepseek-flash`（可通过 `TIER_FLASH_MODEL` 覆盖）；`--tier smart` 仅作兼容别名。
+- **模型档位**：默认 flash-only，所有角色与 Worker 使用 `deepseek-flash`；smart 能力保留，设置 `SMART_ENABLED=1` 后可显式使用 `--tier smart`，并受并发/总次数配额约束。
 - **平台协议封装**：`solver.py` 处理 token 交换、401/429 重试、附件原始字节下载、幂等提交、多 flag 与 `pending` 待补交；`tick.py` 输出统一的阶段建议。
 - **到点收口**：停止 worker、补交 pending flag、尝试 `finish`、生成 `summary.{json,md,html}` 和 `metrics.json`。
 - **可复现镜像**：Dockerfile 固定 Node、pi 与 Python 依赖版本，运行期无需联网安装工具。
@@ -126,6 +126,10 @@ main.py --mode commander
 | `COMMANDER_TASK` | 空 | 追加到 Commander 提示词的额外任务说明 |
 | `TIER_FLASH_MODEL` | `deepseek-flash` | Worker 与 Commander 默认模型 |
 | `COMMANDER_MODEL` | 同 `TIER_FLASH_MODEL` | Commander 模型覆盖 |
+| `SMART_ENABLED` | `0` | `1` 时允许 `--tier smart`；默认全部落 flash |
+| `TIER_SMART_MODEL` | `deepseek-v4-pro` | smart 档模型（启用后生效） |
+| `SMART_MAX_CONCURRENT` | `2` | smart 工位同时运行上限 |
+| `SMART_MAX_SPAWNS` | `6` | smart 工位全场累计上限 |
 | `MAX_WORKER_TOKENS` | `20000000` | 单个 Worker 累计 token 上限；`0` 表示关闭 |
 | `MAX_MEM_PCT` | `70` | 资源准入：内存占用百分比上限 |
 | `MAX_LOAD` | `3.5` | 资源准入：load1 上限 |
@@ -181,7 +185,7 @@ ops/            镜像构建脚本与契约校验
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 组件、状态文件、生命周期与故障恢复
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — 镜像构建、容器运行、凭据与托管部署
-- [`contracts/contracts-v1.md`](contracts/contracts-v1.md) — 运行时契约（v1.2）
+- [`contracts/contracts-v1.md`](contracts/contracts-v1.md) — 运行时契约（v1.4）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 开发与贡献指南
 
 ## 安全注意
